@@ -10,15 +10,20 @@ $cfgDir = Join-Path $env:APPDATA 'TecladoRGB'
 function Paso($t) { Write-Host "`n== $t" -ForegroundColor Cyan }
 function Aviso($t) { Write-Host "   ! $t" -ForegroundColor Yellow }
 function Bien($t) { Write-Host "   ok $t" -ForegroundColor Green }
+$problemas = @()
 
 Paso 'Comprobando el driver de Clevo'
 $dev = Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'ACPI\CLV0001\*' }
 $svc = Get-Service CCDCHUService -EA SilentlyContinue
 if ($dev) { Bien 'Driver "Acpi Bridge" instalado' } else {
+    $problemas += 'Falta el driver de Clevo (Acpi Bridge): el teclado RGB, los ventiladores y las teclas Fn no funcionarán hasta instalarlo.'
     Aviso 'Falta el driver "Acpi Bridge" (sin él no van el teclado RGB, los ventiladores ni las teclas Fn).'
     Aviso 'Instálalo con Windows Update (actualizaciones opcionales > controladores) o desde la web de soporte de Gigabyte G5 KF.'
 }
-if ($svc) { Bien "Servicio DCHU: $($svc.Status)" } else { Aviso 'Falta el servicio CCDCHUService (viene con el mismo driver).' }
+if ($svc) { Bien "Servicio DCHU: $($svc.Status)" } else {
+    Aviso 'Falta el servicio CCDCHUService (viene con el mismo driver).'
+    $problemas += 'Falta el servicio CCDCHUService de Clevo (viene con el driver): sin él la app no puede controlar el hardware.'
+}
 
 Paso 'Quitando la app de Clevo si ha vuelto'
 # Si FnKey está instalado se queda las teclas Fn antes que Unic Center.
@@ -30,6 +35,7 @@ if ($clevo) {
 } else { Bien 'No está instalada' }
 
 Paso 'Copiando Unic Center'
+Aviso 'Si Unic Center está abierto, se cerrará ahora para poder reemplazarlo.'
 Get-Process 'Unic Center' -EA SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 New-Item -ItemType Directory -Force $dest | Out-Null
@@ -57,8 +63,12 @@ Paso 'Abriendo Unic Center'
 Start-Process (Join-Path $dest 'Unic Center.exe') -ArgumentList '--bg'
 Start-Sleep -Seconds 2
 Start-Process (Join-Path $dest 'Unic Center.exe')
-Bien 'Listo'
+if ($problemas.Count -eq 0) { Bien 'Listo' } else {
+    Write-Host "`nInstalado, pero con avisos:" -ForegroundColor Yellow
+    foreach ($p in $problemas) { Aviso $p }
+    Aviso 'Instala el driver (Windows Update o web de soporte de Gigabyte G5 KF) y vuelve a ejecutar este script.'
+}
 
-Write-Host "`nPara ver los FPS: Métricas > Dar permiso, y después cerrar sesión y volver a entrar." -ForegroundColor Gray
+Write-Host "`nPara ver los FPS: en Métricas pulsa Configurar (Métricas flotantes), marca FPS y pulsa Dar permiso; después cierra sesión y vuelve a entrar." -ForegroundColor Gray
 Write-Host 'Pulsa Intro para salir.'
 [void][Console]::ReadLine()

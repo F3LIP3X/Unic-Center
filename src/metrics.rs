@@ -300,7 +300,17 @@ struct Nvml {
 
 impl Nvml {
     fn load() -> Self {
-        Nvml { lib: unsafe { libloading::Library::new("nvml.dll").ok() } }
+        // Ruta absoluta (nunca el nombre suelto, para no cargar una DLL falsa del directorio actual).
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let candidates = [
+            format!(r"{root}\System32\nvml.dll"),
+            r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll".to_string(),
+        ];
+        let lib = candidates
+            .iter()
+            .filter(|p| std::path::Path::new(p).is_file())
+            .find_map(|p| unsafe { libloading::Library::new(p).ok() });
+        Nvml { lib }
     }
 
     fn clock(&self) -> Option<u32> {
@@ -515,10 +525,9 @@ impl State {
                         Kind::Dedicated => (&mut s.dgpu, &mut s.dgpu_name),
                         Kind::Integrated => (&mut s.igpu, &mut s.igpu_name),
                     };
+                    // El nombre va junto al valor máximo: si no, nombre y % podrían ser de gráficas distintas.
                     if slot.is_none_or(|old| v > old) {
                         *slot = Some(v);
-                    }
-                    if name.is_none() {
                         *name = Some(short_gpu_name(desc));
                     }
                 }

@@ -158,6 +158,8 @@ struct LiveData {
     seq: u64,
     reading: Option<Reading>,
     bases: Option<Result<Bases, String>>,
+    /// No se pudo cargar la DLL/driver de Clevo (distinto de un fallo leyendo el punto fijo).
+    driver_err: Option<String>,
     /// Límite de carga que tiene ahora el portátil (activo, inicio, fin).
     flexi: Option<(bool, u8, u8)>,
 }
@@ -178,6 +180,7 @@ impl Live {
                 Ok(m) => m,
                 Err(e) => {
                     if let Ok(mut g) = d.lock() {
+                        g.driver_err = Some(e.clone());
                         g.bases = Some(Err(e));
                     }
                     return;
@@ -504,7 +507,18 @@ struct Panel {
     skip_at: Option<f32>,
     closing: Option<Instant>,
     dirty: bool,
-    last_save: Instant,
+    /// Fecha de config.json la última vez que se miró o se guardó (para ver cambios de fuera).
+    cfg_mtime: Option<std::time::SystemTime>,
+    cfg_check: Instant,
+    /// Proceso de fondo en marcha (se comprueba cada ~2 s) y cuándo toca volver a mirar.
+    bg_alive: bool,
+    bg_check: Instant,
+    /// Pregunta de «cambios sin aplicar» al cerrar.
+    close_modal: bool,
+    /// Desde cuándo se espera a que el portátil acepte el límite de carga.
+    bat_wait: Option<Instant>,
+    /// Error al cargar el driver de Clevo.
+    driver_err: Option<String>,
     hue: f32,
     section: Section,
     /// Momento en que se entró en la sección (aparición escalonada).
@@ -591,7 +605,13 @@ impl Panel {
             skip_at: None,
             closing: None,
             dirty: false,
-            last_save: Instant::now(),
+            cfg_mtime: settings::modified(),
+            cfg_check: Instant::now(),
+            bg_alive: true,
+            bg_check: Instant::now() + Duration::from_secs(3),
+            close_modal: std::env::var("UNIC_SHOT_MODAL").is_ok_and(|v| v == "c"),
+            bat_wait: None,
+            driver_err: None,
             hue,
             section: shot_section().and_then(|i| Section::ALL.get(i).copied()).unwrap_or(Section::Keyboard),
             section_t0: None,
@@ -620,7 +640,7 @@ impl Panel {
             theme: display::Theme::default(),
             bright_now: Arc::new(Mutex::new(None)),
             disp_confirm: None,
-            ovl_modal: std::env::var_os("UNIC_SHOT_MODAL").is_some(),
+            ovl_modal: std::env::var("UNIC_SHOT_MODAL").is_ok_and(|v| v != "c"),
             ovl_backup: (false, 3, 0, false, false),
             fps_perm: crate::fps::has_permission(),
             fps_pending: !crate::fps::has_permission() && crate::fps::granted_pending(),
@@ -681,6 +701,153 @@ impl Panel {
         self.disp_draft.transparency = self.theme.transparency;
     }
 
+    /// Adopta lo que ha cambiado fuera del panel (teclas Fn, bandeja…): los campos sin cambios
+    /// pendientes toman el valor nuevo; los que el usuario está editando conservan su edición.
+    fn adopt_external(&mut self, new: &Settings) {
+        let draft_clean = self.draft == self.applied.fan_curves;
+        let old_color = self.s.color;
+        macro_rules! adopt {
+            ($($f:ident),*) => { $(
+                if self.s.$f == self.applied.$f {
+                    self.s.$f = new.$f.clone();
+                }
+                self.applied.$f = new.$f.clone();
+            )* }
+        }
+        // Lista completa: si Settings gana un campo, esto deja de compilar y no se olvida.
+        let Settings { effect: _, color: _, speed: _, brightness: _, fan: _, fan_curves: _, power: _, battery: _, charge_start: _, charge_stop: _, kb_idle_min: _, warmth: _, overlay: _, overlay_pos: _, overlay_items: _, overlay_graphs: _, overlay_vertical: _ } = new;
+        adopt!(effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical);
+        if draft_clean {
+            self.draft = new.fan_curves;
+        }
+        if self.s.color != old_color {
+            self.hue = rgb_to_hs(self.s.color).0;
+        }
+    }
+
+    /// Settings recién leídos del disco (o los últimos conocidos si el archivo no existe).
+    fn fresh_settings(&self) -> Settings {
+        if settings::modified().is_some() {
+            Settings::load()
+        } else {
+            self.applied.clone()
+        }
+    }
+
+    /// Guarda solo lo que el usuario ha cambiado sobre el archivo actual, para no pisar
+    /// lo que haya cambiado el proceso de fondo mientras tanto.
+    fn save_merged(&mut self) {
+        let mut cur = self.fresh_settings();
+        macro_rules! merge {
+            ($($f:ident),*) => { $(
+                if self.s.$f != self.applied.$f {
+                    cur.$f = self.s.$f.clone();
+                }
+            )* }
+        }
+        merge!(effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical);
+        let flexi_before = self.applied.flexicharger();
+        cur.save();
+        self.cfg_mtime = settings::modified();
+        self.adopt_external(&cur);
+        if self.applied.flexicharger() != flexi_before {
+            self.bat_wait = Some(Instant::now());
+        }
+    }
+
+    /// Cada ~1 s mira si config.json lo ha cambiado otro proceso (no el propio panel al guardar).
+    fn sync_external(&mut self) {
+        if self.cfg_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.cfg_check = Instant::now();
+        let m = settings::modified();
+        if m.is_some() && m != self.cfg_mtime {
+            self.cfg_mtime = m;
+            let new = Settings::load();
+            self.adopt_external(&new);
+        }
+    }
+
+    /// Cerrar el panel: si hay cambios sin aplicar, pregunta antes.
+    fn request_close(&mut self) {
+        if self.closing.is_some() {
+            return;
+        }
+        if self.pending() {
+            self.close_modal = true;
+        } else {
+            self.closing = Some(Instant::now());
+        }
+    }
+
+    /// Pregunta «Tienes cambios sin aplicar»: Aplicar (Intro), Descartar, Cancelar (Esc).
+    fn close_modal_ui(&mut self, ctx: &egui::Context, screen: Rect) {
+        let k = ctx.animate_bool_with_time(Id::new("close_modal_k"), self.close_modal, 0.2);
+        if k <= 0.001 {
+            return;
+        }
+        let a = ease_out(k);
+        let open = self.close_modal;
+        egui::Area::new(Id::new("close_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let p = ui.painter().clone();
+                let back = ui.interact(screen, Id::new("close_back"), Sense::click());
+                p.rect_filled(screen, cr(0.0), Color32::from_black_alpha((190.0 * a) as u8));
+
+                let (w, h) = (460.0, 172.0);
+                let m = Rect::from_center_size(screen.center() + vec2(0.0, (1.0 - a) * 14.0), vec2(w, h));
+                let _ = ui.interact(m, Id::new("close_card"), Sense::click());
+                p.rect_filled(m, cr(16.0), Color32::from_rgb(10, 10, 11).gamma_multiply(a));
+                p.rect_stroke(m, cr(16.0), hair(1.0, LINE.gamma_multiply(a)), StrokeKind::Inside);
+                let (x0, x1) = (m.left() + 24.0, m.right() - 24.0);
+                p.text(pos2(x0, m.top() + 38.0), Align2::LEFT_CENTER, "Tienes cambios sin aplicar", prop(MED + 3.0), WHITE.gamma_multiply(a));
+                p.text(pos2(x0, m.top() + 66.0), Align2::LEFT_CENTER, "Si cierras ahora, se perderán.", prop(SMALL + 2.0), SEC.gamma_multiply(a));
+
+                let by = m.bottom() - 40.0;
+                let ab = Rect::from_min_size(pos2(x1 - 112.0, by - 16.0), vec2(112.0, 32.0));
+                let aresp = clickable(ui, ab, Id::new("close_apply"), open);
+                let ah = ctx.animate_bool_with_time(Id::new("close_apply_h"), open && aresp.hovered(), 0.16);
+                p.rect_filled(ab, cr(16.0), lerp_color(WHITE, Color32::from_gray(225), ah).gamma_multiply(a));
+                p.text(ab.center(), Align2::CENTER_CENTER, "Aplicar", prop(MED), BLACK.gamma_multiply(a));
+                let db = Rect::from_min_size(pos2(ab.left() - 120.0, by - 16.0), vec2(108.0, 32.0));
+                let dresp = clickable(ui, db, Id::new("close_discard"), open);
+                let dh = ctx.animate_bool_with_time(Id::new("close_discard_h"), open && dresp.hovered(), 0.16);
+                p.rect_stroke(db, cr(16.0), hair(1.0, lerp_color(LINE, SEC, dh).gamma_multiply(a)), StrokeKind::Inside);
+                p.text(db.center(), Align2::CENTER_CENTER, "Descartar", prop(MED), lerp_color(SEC, WHITE, dh).gamma_multiply(a));
+                let cb = Rect::from_min_size(pos2(x0, by - 16.0), vec2(108.0, 32.0));
+                let cresp = clickable(ui, cb, Id::new("close_cancel"), open);
+                let ch = ctx.animate_bool_with_time(Id::new("close_cancel_h"), open && cresp.hovered(), 0.16);
+                p.rect_stroke(cb, cr(16.0), hair(1.0, lerp_color(LINE, SEC, ch).gamma_multiply(a)), StrokeKind::Inside);
+                p.text(cb.center(), Align2::CENTER_CENTER, "Cancelar", prop(MED), lerp_color(SEC, WHITE, ch).gamma_multiply(a));
+
+                if open {
+                    let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                    let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+                    if aresp.clicked() || enter {
+                        self.close_modal = false;
+                        self.apply();
+                        // Si hay un error o falta confirmar la resolución, el panel sigue abierto.
+                        if self.apply_msg.is_none() && self.fan_msg.is_none() && self.disp_confirm.is_none() {
+                            self.closing = Some(Instant::now());
+                        }
+                    } else if dresp.clicked() {
+                        self.close_modal = false;
+                        self.discard();
+                        self.closing = Some(Instant::now());
+                    } else if cresp.clicked() || esc || back.clicked() {
+                        self.close_modal = false;
+                    }
+                }
+            });
+        if k < 1.0 {
+            ctx.request_repaint();
+        }
+    }
+
     /// Tras cambiar la resolución: «Deshacer» / «Mantener», y se deshace sola a los 15 s.
     fn confirm_bar(&mut self, ui: &mut egui::Ui, screen: Rect, inner: Rect, a: f32) {
         let Some((t0, prev)) = self.disp_confirm else { return };
@@ -702,7 +869,7 @@ impl Panel {
             return;
         }
         p.circle_filled(pos2(x0 + 3.0, y), 3.0, WHITE.gamma_multiply(a));
-        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, format!("¿Mantener la resolución nueva? Se deshace en {:.0} s", left.ceil()), prop(SMALL + 2.0), WHITE.gamma_multiply(a));
+        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, format!("¿Mantener el modo de pantalla nuevo? Se deshace en {:.0} s", left.ceil()), prop(SMALL + 2.0), WHITE.gamma_multiply(a));
         let kb = Rect::from_min_size(pos2(x1 - 112.0, y - 16.0), vec2(112.0, 32.0));
         let kr = clickable(ui, kb, Id::new("keep_res"), true);
         let kh = ctx.animate_bool_with_time(Id::new("keep_res_h"), kr.hovered(), 0.16);
@@ -736,13 +903,29 @@ impl Panel {
         hline(&p, x0, x1, y - BAR_LINE, LINE.gamma_multiply(a));
 
         // Estado a la izquierda.
+        let no_bg = self.apply_msg.is_none() && self.driver_err.is_none() && !self.bg_alive;
         let (msg, col) = match &self.apply_msg {
             Some(m) => (m.clone(), ERROR),
+            None if self.driver_err.is_some() => ("No encuentro el driver de Clevo (InsydeDCHU.dll): ejecuta instalar.ps1".to_string(), ERROR),
+            None if no_bg => ("El servicio de fondo no está en marcha".to_string(), ERROR),
             None if pending => ("Hay cambios sin aplicar".to_string(), WHITE),
             None => ("Todo aplicado".to_string(), SEC),
         };
         p.circle_filled(pos2(x0 + 3.0, y), 3.0, lerp_color(LINE, WHITE, k).gamma_multiply(a));
-        p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, msg, prop(SMALL + 2.0), col.gamma_multiply(a));
+        let mr = p.text(pos2(x0 + 14.0, y), Align2::LEFT_CENTER, msg, prop(SMALL + 2.0), col.gamma_multiply(a));
+        // Servicio de fondo parado: «Iniciar» lo arranca.
+        if no_bg {
+            let sb = Rect::from_min_size(pos2(mr.right() + 12.0, y - 12.0), vec2(64.0, 24.0));
+            let sresp = clickable(ui, sb, Id::new("start_bg"), true);
+            let sh = ctx.animate_bool_with_time(Id::new("start_bg_h"), sresp.hovered(), 0.16);
+            p.rect_stroke(sb, cr(12.0), hair(1.0, lerp_color(LINE, SEC, sh).gamma_multiply(a)), StrokeKind::Inside);
+            p.text(sb.center(), Align2::CENTER_CENTER, "Iniciar", prop(SMALL + 2.0), lerp_color(SEC, WHITE, sh).gamma_multiply(a));
+            if sresp.clicked() {
+                win::ensure_background();
+                self.bg_alive = true;
+                self.bg_check = Instant::now() + Duration::from_secs(5);
+            }
+        }
 
         // Aplicar: blanco relleno cuando hay algo pendiente.
         let ab = Rect::from_min_size(pos2(x1 - 112.0, y - 16.0), vec2(112.0, 32.0));
@@ -940,11 +1123,7 @@ impl Panel {
                 match i {
                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                     1 => ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized)),
-                    _ => {
-                        if self.closing.is_none() {
-                            self.closing = Some(Instant::now());
-                        }
-                    }
+                    _ => self.request_close(),
                 }
             }
         }
@@ -1620,12 +1799,16 @@ impl Panel {
             (format!("Sin curva: {e}"), ERROR)
         } else if bases.is_none() {
             ("Leyendo el punto fijo del firmware…".to_string(), SEC)
+        } else if self.s.fan != Some(FanMode::Custom) {
+            ("La curva solo se usa en modo Personalizado · al arrastrar un punto se elige ese modo".to_string(), SEC)
         } else if pending {
             ("Curva sin aplicar · pulsa «Aplicar» abajo · «Restablecer» vuelve al preajuste F3LIP3X".to_string(), SEC)
         } else {
             ("Curva guardada".to_string(), SEC)
         };
         spaced(&p, pos2(x0, y + 26.0), Align2::LEFT_CENTER, &msg, SMALL, msg_c.gamma_multiply(a));
+        // Fuera de «Personalizado» la curva no se envía: el editor se ve atenuado.
+        let a = if self.s.fan == Some(FanMode::Custom) { a } else { a * 0.6 };
 
         // Gráfica.
         let g = Rect::from_min_max(pos2(x0 + 36.0, y + 46.0), pos2(x1 - 8.0, (area.bottom() - 24.0).min(y + 46.0 + 360.0)));
@@ -1726,6 +1909,11 @@ impl Panel {
                     let cur = *self.draft.get(self.curve_gpu);
                     *self.draft.get_mut(self.curve_gpu) = fan::constrain(&base, cur, k, t, d);
                     self.fan_msg = None;
+                    // Arrastrar un punto elige «Personalizado» (pendiente de aplicar).
+                    if self.s.fan != Some(FanMode::Custom) {
+                        self.s.fan = Some(FanMode::Custom);
+                        self.changed();
+                    }
                 }
             }
             if resp.drag_stopped() {
@@ -1941,13 +2129,17 @@ impl Panel {
             || self.disp_draft.transparency != self.theme.transparency
     }
 
+    /// Aplica modo, brillo y tema por separado: si uno falla, los demás se aplican igualmente
+    /// y se devuelven todos los errores juntos.
     fn apply_display(&mut self) -> Result<(), String> {
         let Some(info) = self.disp.clone() else { return Ok(()) };
+        let mut errors: Vec<String> = Vec::new();
         if let (Some(m), Some(cur)) = (self.disp_draft.mode, info.current) {
             if m != cur {
-                display::set_mode(&info, m)?;
-                if (m.w, m.h) != (cur.w, cur.h) {
-                    self.disp_confirm = Some((Instant::now(), cur));
+                match display::set_mode(&info, m) {
+                    // Cualquier cambio de modo (también solo los hercios) se confirma o se deshace.
+                    Ok(()) => self.disp_confirm = Some((Instant::now(), cur)),
+                    Err(e) => errors.push(e),
                 }
             }
         }
@@ -1967,7 +2159,11 @@ impl Panel {
         let bright = self.disp_draft.bright;
         self.load_display_keep_brightness();
         self.disp_draft.bright = bright;
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join(" · "))
+        }
     }
 
     fn load_display_keep_brightness(&mut self) {
@@ -2227,7 +2423,7 @@ impl Panel {
             vline(&p, fx(v), by + 1.0, by + 7.0, tick_c.gamma_multiply(a3 * 0.8));
         }
         if self.s.battery.is_some() {
-            p.text(pos2(fx(lo_v), by + 20.0), Align2::CENTER_CENTER, format!("{lo_v:.0}"), prop(SMALL + 1.0), TEXT2.gamma_multiply(a3 * has));
+            p.text(pos2(fx(lo_v), by + 20.0), Align2::CENTER_CENTER, format!("{lo_v:.0} %"), prop(SMALL + 1.0), TEXT2.gamma_multiply(a3 * has));
             p.text(pos2(fx(hi_v), by + 20.0), Align2::CENTER_CENTER, format!("{hi_v:.0} %"), prop(SMALL + 1.0), WHITE.gamma_multiply(a3 * has));
         }
         // Batería actual sobre la barra.
@@ -2241,9 +2437,17 @@ impl Panel {
         // Estado real: lo que tiene guardado el portátil y lo que hace la batería ahora.
         let fw = self.flexi_fw;
         let want = self.applied.flexicharger();
+        let waiting = fw.is_some() && want.is_some() && want != fw;
+        if !waiting {
+            self.bat_wait = None;
+        } else if self.bat_wait.is_none() {
+            self.bat_wait = Some(Instant::now());
+        }
+        let timed_out = waiting && self.bat_wait.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
         let fw_txt = match fw {
             None => "Leyendo el límite del portátil…".to_string(),
-            Some(_) if want.is_some() && want != fw => "Aplicando en el portátil…".to_string(),
+            Some(_) if timed_out => "No se pudo aplicar el límite".to_string(),
+            Some(_) if waiting => "Aplicando en el portátil…".to_string(),
             Some((false, _, _)) => "Portátil: sin límite, carga hasta el 100 %".to_string(),
             Some((true, s, e)) => format!("Portátil: deja de cargar al {e} % y vuelve a cargar por debajo del {s} %"),
         };
@@ -2265,7 +2469,7 @@ impl Panel {
         };
         let dot = pos2(x0 + 3.0, by + 42.0);
         p.circle_filled(dot, 3.0, (if ok { WHITE } else { SEC }).gamma_multiply(a3));
-        p.text(pos2(x0 + 14.0, by + 42.0), Align2::LEFT_CENTER, fw_txt, prop(SMALL + 2.0), TEXT2.gamma_multiply(a3));
+        p.text(pos2(x0 + 14.0, by + 42.0), Align2::LEFT_CENTER, fw_txt, prop(SMALL + 2.0), (if timed_out { ERROR } else { TEXT2 }).gamma_multiply(a3));
         p.text(pos2(x0 + 14.0, by + 62.0), Align2::LEFT_CENTER, now_txt, prop(SMALL + 1.0), SEC.gamma_multiply(a3));
         p.text(pos2(x0 + 14.0, by + 80.0), Align2::LEFT_CENTER, why_txt, prop(SMALL + 1.0), SEC.gamma_multiply(a3));
 
@@ -2330,6 +2534,7 @@ impl eframe::App for Panel {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         PPP.with(|p| p.set(ctx.pixels_per_point()));
+        let was_modal = self.close_modal;
 
         // Saltar la intro con un clic o una tecla.
         if self.skip_at.is_none() && self.t() < INTRO_EXIT {
@@ -2380,6 +2585,7 @@ impl eframe::App for Panel {
                 if g.bases.is_some() {
                     self.bases = g.bases.clone();
                 }
+                self.driver_err = g.driver_err.clone();
             }
         }
         // Métricas del sistema (1 Hz) solo con ventiladores o métricas a la vista.
@@ -2460,31 +2666,71 @@ impl eframe::App for Panel {
                 self.apply_bar(ui, screen, inner, fade);
             });
 
+        // Esc cierra el panel solo si ninguna ventanita lo tenía abierto al empezar el fotograma.
+        let esc_free = !self.ovl_modal && !self.close_modal;
         if main >= 1.0 && (self.ovl_modal || ctx.animate_bool_with_time(Id::new("ovl_modal_k"), self.ovl_modal, 0.2) > 0.0) {
             self.overlay_modal(ctx, screen);
         }
-
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.closing.is_none() && main >= 1.0 && !self.ovl_modal {
-            self.closing = Some(Instant::now());
+        if main >= 1.0 && (self.close_modal || ctx.animate_bool_with_time(Id::new("close_modal_k"), self.close_modal, 0.2) > 0.0) {
+            self.close_modal_ui(ctx, screen);
         }
 
-        // Guardar como mucho cada 40 ms (el fondo lo recoge y lo aplica).
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.closing.is_none() && main >= 1.0 && esc_free {
+            self.request_close();
+        }
+
+        // Cambios hechos desde fuera (teclas Fn, bandeja) y estado del proceso de fondo.
+        self.sync_external();
+        if Instant::now() >= self.bg_check {
+            self.bg_check = Instant::now() + Duration::from_secs(2);
+            self.bg_alive = bg_running();
+        }
+
+        // Guardar al pulsar «Aplicar» (el fondo lo recoge y lo aplica), sin pisar cambios de fuera.
         if self.dirty {
-            self.s.save();
-            self.applied = self.s.clone();
+            self.save_merged();
             self.dirty = false;
-            self.last_save = Instant::now();
         }
 
         // Repintar sin parar solo mientras algo se mueve.
-        if self.intro_running() || self.closing.is_some() || self.revealing() || self.dirty {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized {
+            // Sin ventana a la vista: solo seguir mirando config.json de vez en cuando.
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        } else if self.intro_running() || self.closing.is_some() || self.revealing() || self.dirty {
             ctx.request_repaint();
         } else if self.section == Section::Keyboard {
-            // Vista previa y muestras de la lista animadas (~30 fps).
-            ctx.request_repaint_after(Duration::from_millis(33));
+            // Vista previa y muestras de la lista animadas: ~30 fps con un efecto en marcha;
+            // con luz fija solo se mueven las muestras de la lista, y basta ~15 fps.
+            let ms = if self.s.effect.animated() { 33 } else { 66 };
+            ctx.request_repaint_after(Duration::from_millis(ms));
         } else if matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Controls) {
             ctx.request_repaint_after(Duration::from_millis(500));
+        } else {
+            // Nada en vivo: un repintado por segundo para detectar cambios de fuera.
+            ctx.request_repaint_after(Duration::from_millis(1000));
         }
+
+        // Alt+F4 con cambios sin aplicar: preguntar antes de cerrar.
+        if self.closing.is_none() && ctx.input(|i| i.viewport().close_requested()) && self.pending() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.close_modal = true;
+        }
+        // La pregunta se acaba de abrir en este fotograma: dibujarla ya.
+        if self.close_modal && !was_modal {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// ¿Está en marcha el proceso de fondo? (su mutex de instancia única, ver `main.rs --bg`).
+fn bg_running() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name: Vec<u16> = "Local\\TecladoRGB.bg".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+        // Cerrarlo: si no, el mutex seguiría vivo aunque su dueño se cierre.
+        !h.is_null() && windows_sys::Win32::Foundation::CloseHandle(h) != 0
     }
 }
 
@@ -2933,7 +3179,7 @@ p.text(pos2(gr.right() + 12.0, y), Align2::LEFT_CENTER, "Con gráficas", prop(ME
                     ("RED", rate(sys.net_down), sys.series(Series::NetDown), Color32::from_rgb(120, 170, 255)),
                     ("DISCO", rate(sys.disk_read.zip(sys.disk_write).map(|(a, b)| a + b)), sys.series(Series::DiskRead), WHITE),
                     ("BAT", sys.bat_pct.map_or("—".into(), |v| format!("{v} %")), sys.series(Series::Battery), Color32::from_rgb(118, 214, 120)),
-                    ("FPS", if self.fps_perm { "144".into() } else { "sin permiso".into() }, None, ERROR),
+                    ("FPS", if self.fps_perm { "—".into() } else { "sin permiso".into() }, None, ERROR),
                 ];
                 let mut shown: Vec<_> = items.iter().enumerate().filter(|(i, _)| self.s.overlay_items & (1 << i) != 0).map(|(_, x)| x).collect();
                 if self.s.overlay_items & (1 << FPS_BIT) != 0 {

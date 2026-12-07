@@ -20,7 +20,7 @@ App propia para el **Gigabyte G5 KF** (portátil Clevo) que sustituye a las apps
    - copia el programa y las DLL a `%LOCALAPPDATA%\TecladoRGB`;
    - restaura tus ajustes;
    - activa el arranque con Windows y abre la app.
-4. Para ver los FPS: en *Métricas*, pulsa *Dar permiso* y después cierra sesión y vuelve a entrar.
+4. Para ver los FPS: en *Métricas* pulsa *Configurar* (ventana «Métricas flotantes»), marca *FPS* y pulsa *Dar permiso*; después cierra sesión y vuelve a entrar.
 
 No necesitas compilar nada: `dist\Unic Center.exe` ya está listo.
 

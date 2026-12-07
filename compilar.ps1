@@ -10,15 +10,21 @@ if (-not (Get-Command cargo -EA SilentlyContinue)) {
     winget install --id Rustlang.Rustup -e --accept-source-agreements --accept-package-agreements
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
-rustup toolchain install stable-x86_64-pc-windows-gnu
-rustup default stable-x86_64-pc-windows-gnu
+# Solo se instala el toolchain; rust-toolchain.toml lo activa para este proyecto (no se cambia tu toolchain global).
+rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+if ($LASTEXITCODE -ne 0) { throw "No se pudo instalar el toolchain de Rust (stable-x86_64-pc-windows-gnu)" }
 
 $winlibs = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'BrechtSanders.WinLibs*' -EA SilentlyContinue | Select-Object -First 1
 if (-not $winlibs) {
     winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e --accept-source-agreements --accept-package-agreements
     $winlibs = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'BrechtSanders.WinLibs*' | Select-Object -First 1
 }
+if (-not $winlibs) { throw "No se encontró WinLibs (compilador MinGW) tras instalarlo con winget. Instala BrechtSanders.WinLibs.POSIX.UCRT a mano y vuelve a ejecutar compilar.ps1." }
 $env:PATH = (Join-Path $winlibs.FullName 'mingw64\bin') + ";$env:PATH"
+
+# Que el .exe no incluya rutas con tu nombre de usuario (registro de cargo y carpeta del proyecto).
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$PSScriptRoot=src-root"
 
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'La compilación ha fallado' }

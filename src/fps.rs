@@ -268,6 +268,12 @@ pub fn granted_pending() -> bool {
         if NetUserGetLocalGroups(std::ptr::null(), u.as_ptr(), 0, LG_INCLUDE_INDIRECT, &mut buf, u32::MAX, &mut read, &mut total) != 0 {
             return false;
         }
+        if buf.is_null() || read == 0 {
+            if !buf.is_null() {
+                NetApiBufferFree(buf as *const _);
+            }
+            return false;
+        }
         let items = std::slice::from_raw_parts(buf as *const LOCALGROUP_USERS_INFO_0, read as usize);
         let found = items.iter().any(|g| {
             let mut n = 0;

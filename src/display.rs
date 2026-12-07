@@ -224,7 +224,7 @@ pub fn set_mode(info: &Info, m: Mode) -> Result<(), String> {
 
 /// Brillo del panel del portátil (0..100) por WMI. Tarda ~1 s: llamar desde un hilo.
 pub fn brightness() -> Option<u8> {
-    let out = std::process::Command::new("powershell")
+    let out = std::process::Command::new(powershell_exe())
         .args(["-NoProfile", "-Command", "(Get-CimInstance -Namespace root/wmi WmiMonitorBrightness).CurrentBrightness"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -232,15 +232,37 @@ pub fn brightness() -> Option<u8> {
     String::from_utf8_lossy(&out.stdout).trim().lines().next()?.trim().parse().ok()
 }
 
-pub fn set_brightness(v: u8) {
+/// Ruta absoluta de Windows PowerShell (no se busca por el PATH).
+fn powershell_exe() -> String {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe")
+}
+
+/// Cambia el brillo y espera al resultado. Tarda ~1 s: llamar desde un hilo.
+pub fn try_set_brightness(v: u8) -> Result<(), String> {
     let cmd = format!(
         "Get-CimInstance -Namespace root/wmi WmiMonitorBrightnessMethods | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=0; Brightness={}}}",
         v.min(100)
     );
-    let _ = std::process::Command::new("powershell")
+    let out = std::process::Command::new(powershell_exe())
         .args(["-NoProfile", "-Command", &cmd])
         .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+        .output()
+        .map_err(|e| format!("No se pudo ejecutar PowerShell: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("No se pudo cambiar el brillo: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+/// Versión sin espera (la usa el panel): lanza el cambio en un hilo y registra el fallo si lo hay.
+pub fn set_brightness(v: u8) {
+    std::thread::spawn(move || {
+        if let Err(e) = try_set_brightness(v) {
+            eprintln!("{e}");
+        }
+    });
 }
 
 // ------------------------------------------------------------------ tema
@@ -268,12 +290,20 @@ pub fn theme() -> Theme {
 }
 
 pub fn set_theme(dark: bool, transparency: bool) {
+    if let Err(e) = try_set_theme(dark, transparency) {
+        eprintln!("{e}");
+    }
+}
+
+pub fn try_set_theme(dark: bool, transparency: bool) -> Result<(), String> {
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    if let Ok((k, _)) = hkcu.create_subkey(PERSONALIZE) {
-        let light = if dark { 0u32 } else { 1u32 };
-        let _ = k.set_value("AppsUseLightTheme", &light);
-        let _ = k.set_value("SystemUsesLightTheme", &light);
-        let _ = k.set_value("EnableTransparency", &(transparency as u32));
+    let (k, _) = hkcu.create_subkey(PERSONALIZE).map_err(|e| format!("No se pudo abrir la clave del tema: {e}"))?;
+    let light = if dark { 0u32 } else { 1u32 };
+    let mut err = None;
+    for (n, v) in [("AppsUseLightTheme", light), ("SystemUsesLightTheme", light), ("EnableTransparency", transparency as u32)] {
+        if let Err(e) = k.set_value(n, &v) {
+            err = Some(format!("No se pudo guardar {n}: {e}"));
+        }
     }
     // Avisar a Windows y a las apps abiertas para que cambien ya.
     let topic = wide("ImmersiveColorSet");
@@ -281,6 +311,7 @@ pub fn set_theme(dark: bool, transparency: bool) {
         let mut res = 0usize;
         SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0 as WPARAM, topic.as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 200, &mut res);
     }
+    err.map_or(Ok(()), Err)
 }
 
 // ------------------------------------------------------------- filtro cálido

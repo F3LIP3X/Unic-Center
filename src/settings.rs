@@ -2,7 +2,8 @@ pub use crate::dchu::{FanMode, PowerMode};
 pub use crate::fan::Curves;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::SystemTime;
 
 /// Efectos de luz. Todos los anima la app (teclado de una zona: un color para todo el teclado).
@@ -267,25 +268,104 @@ pub fn modified() -> Option<SystemTime> {
     std::fs::metadata(path()).and_then(|m| m.modified()).ok()
 }
 
+/// Apunta una línea en fn.log (compartido con las teclas Fn) para dejar rastro de problemas.
+pub fn log_line(code: u32, what: &str) {
+    use std::io::Write;
+    if cfg!(test) {
+        return; // las pruebas no tocan el fn.log real
+    }
+    let p = path().with_file_name("fn.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 64 * 1024) {
+        let _ = std::fs::remove_file(&p);
+    }
+    let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        let _ = writeln!(f, "{secs} {code} {what}");
+    }
+}
+
+/// Guarda una copia del config.json que no se pudo leer, antes de que un guardado lo pise.
+/// Devuelve la ruta de la copia (None si ya estaba copiado o no se pudo).
+fn backup_bad(p: &Path, text: &str) -> Option<PathBuf> {
+    let bad = p.with_file_name("config.bad.json");
+    let target = match std::fs::read_to_string(&bad) {
+        Ok(old) if old == text => return None, // ya está copiado
+        Ok(_) => {
+            let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            p.with_file_name(format!("config.{secs}.bad.json"))
+        }
+        Err(_) => bad,
+    };
+    std::fs::write(&target, text).ok().map(|_| target)
+}
+
 impl Settings {
-    pub fn load() -> Self {
-        std::fs::read_to_string(path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+    /// Deja cada valor dentro de lo que la app sabe usar (un config.json editado o corrupto
+    /// no debe causar comportamientos raros).
+    pub fn sanitize(&mut self) {
+        self.brightness = self.brightness.min(4);
+        self.charge_start = self.charge_start.clamp(CHARGE_START[0], CHARGE_START[CHARGE_START.len() - 1]);
+        self.charge_stop = self.charge_stop.clamp(CHARGE_STOP[0], CHARGE_STOP[CHARGE_STOP.len() - 1]);
+        self.kb_idle_min = self.kb_idle_min.min(240);
+        self.warmth = self.warmth.min(3);
+        self.overlay_pos = self.overlay_pos.min(7);
+        self.overlay_items &= (1u16 << OVERLAY_ITEMS.len()) - 1;
     }
 
-    pub fn save(&self) {
-        let p = path();
+    /// Lee un config.json: si no existe, valores por defecto; si no se entiende, guarda una
+    /// copia aparte (config.bad.json) y devuelve los valores por defecto.
+    pub fn load_from(p: &Path) -> Self {
+        let Ok(text) = std::fs::read_to_string(p) else { return Settings::default() };
+        match serde_json::from_str::<Settings>(&text) {
+            Ok(mut s) => {
+                s.sanitize();
+                s
+            }
+            Err(e) => {
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                let saved = backup_bad(p, &text);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    let dest = saved.map(|d| d.display().to_string()).unwrap_or_else(|| "sin copia nueva".into());
+                    log_line(0, &format!("config.json ilegible ({e}); copia en {dest}; se usan los valores por defecto"));
+                }
+                Settings::default()
+            }
+        }
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&path())
+    }
+
+    /// Escribe en un temporal propio de este proceso y lo renombra encima (el fondo, el panel
+    /// y la ventanita pueden guardar a la vez). Devuelve false si no se pudo.
+    pub fn save_to(&self, p: &Path) -> bool {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            // Escribir y renombrar para que el fondo nunca lea un archivo a medias.
-            let tmp = p.with_extension("tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &p);
+        let Ok(json) = serde_json::to_string_pretty(self) else { return false };
+        static N: AtomicU32 = AtomicU32::new(0);
+        let tmp = p.with_extension(format!("{}.{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        if std::fs::write(&tmp, json).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        // En Windows el renombrado falla si alguien tiene el archivo abierto un instante.
+        for i in 0..6u64 {
+            if std::fs::rename(&tmp, p).is_ok() {
+                return true;
             }
+            if i < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(25 * (i + 1)));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
+
+    pub fn save(&self) {
+        if !self.save_to(&path()) {
+            log_line(0, "no pude guardar config.json");
         }
     }
 
@@ -331,6 +411,47 @@ mod tests {
         assert_eq!(s.battery, Some(BatteryMode::Custom));
         assert_eq!((s.charge_start, s.charge_stop), (50, 90));
         assert_eq!(s.fan_curves, Curves::PRESET);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("unic-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn sanitize_clamps() {
+        let json = r#"{"brightness":200,"charge_start":3,"charge_stop":255,"kb_idle_min":255,"warmth":9,"overlay_pos":99,"overlay_items":65535}"#;
+        let dir = temp_dir("clamp");
+        let p = dir.join("config.json");
+        std::fs::write(&p, json).unwrap();
+        let s = Settings::load_from(&p);
+        assert_eq!(s.brightness, 4);
+        assert_eq!(s.charge_start, 40);
+        assert_eq!(s.charge_stop, 100);
+        assert_eq!(s.kb_idle_min, 240);
+        assert_eq!(s.warmth, 3);
+        assert_eq!(s.overlay_pos, 7);
+        assert_eq!(s.overlay_items, 0x1FF);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bad_file_is_backed_up() {
+        let dir = temp_dir("bad");
+        let p = dir.join("config.json");
+        std::fs::write(&p, "{ esto no es json").unwrap();
+        assert_eq!(Settings::load_from(&p), Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.join("config.bad.json")).unwrap(), "{ esto no es json");
+        // Un guardado posterior ya no pierde nada.
+        assert!(Settings::default().save_to(&p));
+        assert!(std::fs::read_to_string(dir.join("config.bad.json")).is_ok());
+        assert_eq!(Settings::load_from(&p), Settings::default());
+        // Ningún temporal queda suelto.
+        let tmps = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
+        assert_eq!(tmps, 0);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

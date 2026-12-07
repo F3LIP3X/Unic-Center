@@ -49,10 +49,38 @@ pub fn start() {
     // Un hilo solo escucha el driver y otro hace las acciones: si una acción tarda
     // (modo avión, DLL de Clevo...), las teclas siguientes no se pierden.
     let (tx, rx) = std::sync::mpsc::channel::<u32>();
+    // Último brillo encendido conocido: al arrancar y cada vez que cambie el config.json
+    // (el panel también toca la luz), para que la tecla de encender/apagar vuelva a ese nivel.
+    let b = Settings::load().brightness;
+    if b > 0 {
+        LAST_ON.store(b.min(4), Ordering::Relaxed);
+    }
+    std::thread::spawn(|| {
+        let mut seen = crate::settings::modified();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let now = crate::settings::modified();
+            if now != seen {
+                seen = now;
+                let b = Settings::load().brightness;
+                if b > 0 {
+                    LAST_ON.store(b.min(4), Ordering::Relaxed);
+                }
+            }
+        }
+    });
     std::thread::spawn(move || {
-        let ctl = Controls::load(&crate::win::exe_dir()).ok();
+        let mut ctl: Option<Controls> = None;
+        let mut ctl_err = String::new();
+        let mut last_try = std::time::Instant::now();
+        try_load(&mut ctl, &mut ctl_err);
         while let Ok(code) = rx.recv() {
-            handle(code, ctl.as_ref());
+            // Si InsydeDCHU.dll no cargó, se reintenta con las teclas siguientes (cada 5 s como mucho).
+            if ctl.is_none() && !is_ignored(code) && last_try.elapsed() >= Duration::from_secs(5) {
+                last_try = std::time::Instant::now();
+                try_load(&mut ctl, &mut ctl_err);
+            }
+            handle(code, ctl.as_ref(), &ctl_err);
         }
     });
     std::thread::spawn(move || {
@@ -62,6 +90,31 @@ pub fn start() {
             std::thread::sleep(Duration::from_secs(5));
         }
     });
+}
+
+/// Carga los controles de Clevo; si falla, guarda el motivo (y lo apunta en fn.log si es nuevo).
+fn try_load(ctl: &mut Option<Controls>, err: &mut String) {
+    match Controls::load(&crate::win::exe_dir()) {
+        Ok(c) => {
+            if !err.is_empty() {
+                log(0, "Controls: cargado tras un fallo anterior");
+            }
+            err.clear();
+            *ctl = Some(c);
+        }
+        Err(e) => {
+            let msg = format!("no pude cargar Controls (InsydeDCHU.dll): {e}");
+            if *err != msg {
+                log(0, &msg);
+            }
+            *err = msg;
+        }
+    }
+}
+
+/// Códigos que se ignoran a propósito (ruido del driver): ni se apuntan ni hacen nada.
+fn is_ignored(code: u32) -> bool {
+    matches!(code, 250 | 251 | 215)
 }
 
 /// Abre el dispositivo y atiende teclas hasta que algo falle.
@@ -126,7 +179,10 @@ fn listen(tx: &std::sync::mpsc::Sender<u32>) {
 
 static LAST_ON: AtomicU8 = AtomicU8::new(4);
 
-fn handle(code: u32, ctl: Option<&Controls>) {
+fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
+    if is_ignored(code) {
+        return;
+    }
     let osd = |icon, on, title: &str, sub: &str| Some(Osd { icon, on, title: title.into(), sub: sub.into(), level: None });
     let shown: Option<Osd> = match code {
         129 | 130 | 159 => {
@@ -136,7 +192,7 @@ fn handle(code: u32, ctl: Option<&Controls>) {
             }
             s.brightness = match code {
                 129 => s.brightness.saturating_sub(1),
-                130 => (s.brightness + 1).min(4),
+                130 => s.brightness.saturating_add(1).min(4),
                 _ if s.brightness > 0 => 0,
                 _ => LAST_ON.load(Ordering::Relaxed).clamp(1, 4),
             };
@@ -156,16 +212,26 @@ fn handle(code: u32, ctl: Option<&Controls>) {
         }
         246 | 247 => {
             let on = code == 247;
-            if let Some(c) = ctl {
-                c.set_camera(on);
+            match ctl {
+                Some(c) => {
+                    c.set_camera(on);
+                    osd(Icon::Camera, on, "Cámara", if on { "Activada" } else { "Desactivada" })
+                }
+                None => {
+                    log(code, &format!("cámara: sin controles de Clevo ({ctl_err})"));
+                    osd(Icon::Camera, false, "Cámara", "No disponible")
+                }
             }
-            osd(Icon::Camera, on, "Cámara", if on { "Activada" } else { "Desactivada" })
         }
         134 => {
             let on = !controls::airplane_on().unwrap_or(false);
             match ctl {
                 Some(c) if c.set_airplane(on) => osd(Icon::Airplane, on, "Modo avión", if on { "Activado" } else { "Desactivado" }),
-                _ => osd(Icon::Airplane, false, "Modo avión", "Falta InsydeAirplanemodehid.dll"),
+                Some(_) => osd(Icon::Airplane, false, "Modo avión", "Falta InsydeAirplanemodehid.dll"),
+                None => {
+                    log(code, &format!("modo avión: sin controles de Clevo ({ctl_err})"));
+                    osd(Icon::Airplane, false, "Modo avión", "No disponible")
+                }
             }
         }
         143 | 112 => {
@@ -195,14 +261,6 @@ fn handle(code: u32, ctl: Option<&Controls>) {
 
 /// Apunta cada tecla en %APPDATA%\TecladoRGB\fn.log (para probar y ver códigos nuevos).
 fn log(code: u32, what: &str) {
-    use std::io::Write;
-    let p = crate::settings::path().with_file_name("fn.log");
-    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 64 * 1024) {
-        let _ = std::fs::remove_file(&p);
-    }
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
-        let _ = writeln!(f, "{secs} {code} {what}");
-    }
+    crate::settings::log_line(code, what);
 }
 

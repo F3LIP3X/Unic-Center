@@ -68,6 +68,8 @@ fn main() {
     } else {
         win::ensure_background();
         if std::env::var_os("UNIC_SHOT").is_none() && !win::single_instance("Local\\TecladoRGB.panel") {
+            // Ya hay un panel abierto: se trae al frente en vez de salir sin más.
+            win::focus_panel();
             return;
         }
         panel::run();

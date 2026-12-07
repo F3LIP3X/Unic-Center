@@ -2770,9 +2770,13 @@ impl eframe::App for Panel {
         } else if self.intro_running() || self.closing.is_some() || self.revealing() || self.dirty {
             ctx.request_repaint();
         } else if self.section == Section::Keyboard {
-            // Vista previa y muestras de la lista animadas: ~30 fps con un efecto en marcha;
-            // con luz fija solo se mueven las muestras de la lista, y basta ~15 fps.
-            let ms = if self.s.effect.animated() { 33 } else { 66 };
+            // Vista previa y muestras de la lista animadas: ~20 fps con un efecto en marcha;
+            // con luz fija solo se mueven las muestras de la lista, y basta ~10 fps.
+            // Si la ventana no tiene el foco (p. ej. detrás del juego), a la mitad.
+            let mut ms = if self.s.effect.animated() { 50 } else { 100 };
+            if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
+                ms *= 2;
+            }
             ctx.request_repaint_after(Duration::from_millis(ms));
         } else if matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Controls) {
             ctx.request_repaint_after(Duration::from_millis(500));

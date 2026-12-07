@@ -399,9 +399,13 @@ fn header(p: &Painter, x0: f32, x1: f32, y: f32, title: &str, status: &str, stat
 
 /// Etiqueta pequeña de un bloque, con valor opcional a la derecha.
 fn label(p: &Painter, x0: f32, x1: f32, y: f32, text: &str, right: Option<&str>, a: f32) {
-    spaced(p, pos2(x0, y), Align2::LEFT_CENTER, text, SMALL, SEC.gamma_multiply(a));
+    let l = spaced(p, pos2(x0, y), Align2::LEFT_CENTER, text, SMALL, SEC.gamma_multiply(a));
     if let Some(r) = right {
-        p.text(pos2(x1, y), Align2::RIGHT_CENTER, r, prop(SMALL + 1.0), TEXT2.gamma_multiply(a));
+        // El texto de la derecha solo se dibuja si queda al menos 16 puntos de aire con el de la izquierda.
+        let w = p.layout_no_wrap(r.to_string(), prop(SMALL + 1.0), WHITE).size().x;
+        if x1 - w >= l.right() + 16.0 {
+            p.text(pos2(x1, y), Align2::RIGHT_CENTER, r, prop(SMALL + 1.0), TEXT2.gamma_multiply(a));
+        }
     }
 }
 
@@ -890,7 +894,7 @@ impl Panel {
         );
         let r = p.text(pos2(PAD + ls + 9.0, cy), Align2::LEFT_CENTER, "Unic", prop(MED + 1.0), WHITE.gamma_multiply(a));
         let r = p.text(pos2(r.right() + 6.0, cy), Align2::LEFT_CENTER, "Center", prop(MED + 1.0), SEC.gamma_multiply(a));
-        p.text(pos2(r.right() + 7.0, cy + 1.0), Align2::LEFT_CENTER, crate::APP_VERSION, prop(SMALL), SEC.gamma_multiply(a * 0.7));
+        p.text(pos2(r.right() + 7.0, cy + 1.0), Align2::LEFT_CENTER, crate::APP_VERSION, prop(SMALL), SEC.gamma_multiply(a * 0.8));
 
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let btn = 40.0;
@@ -1101,22 +1105,24 @@ impl Panel {
         let right_x = x0 + left_w + 32.0;
         let right_w = x1 - right_x;
 
-        let body_h = (left_w / 2.5).clamp(96.0, 230.0);
+        let body_h = (left_w / 2.5).clamp(96.0, 300.0);
         let avail = inner.bottom() - top;
         // Lo que va debajo de la vista previa: nombre (32) + brillo, color, velocidad (3 × 64).
         let body_h = body_h.min(avail - 32.0 - 3.0 * 64.0 - 24.0).max(80.0);
         let body = Rect::from_min_size(pos2(x0 + 12.0, top + 12.0), vec2(left_w - 24.0, body_h));
         self.preview(ui, body, fade);
 
+        // Con la ventana alta, brillo, color y velocidad se separan un poco más.
+        let step = 64.0 + ((inner.bottom() - body.bottom() - 40.0 - 3.0 * 64.0 - 24.0) / 3.0).clamp(0.0, 30.0);
         let mut y = body.bottom() + 40.0;
         self.brightness(ui, x0, x0 + left_w, y, fade, active);
-        y += 64.0;
+        y += step;
         self.color(ui, x0, x0 + left_w, y, fade, active);
-        y += 64.0;
+        y += step;
         self.speed(ui, x0, x0 + left_w, y, fade, active);
 
         vline(&p, x0 + left_w + 16.0, top + 4.0, (y + 32.0).min(inner.bottom()), LINE.gamma_multiply(fade * self.reveal(1).0));
-        self.effects(ui, right_x, right_w, top, fade, active);
+        self.effects(ui, right_x, right_w, top, inner.bottom(), fade, active);
     }
 
     fn preview(&mut self, ui: &mut egui::Ui, body: Rect, fade: f32) {
@@ -1181,7 +1187,7 @@ impl Panel {
         spaced(&p, pos2(body.center().x, body.bottom() + 28.0), Align2::CENTER_CENTER, &caption, SMALL, SEC.gamma_multiply(a));
     }
 
-    fn effects(&mut self, ui: &mut egui::Ui, x0: f32, w: f32, top: f32, fade: f32, active: bool) {
+    fn effects(&mut self, ui: &mut egui::Ui, x0: f32, w: f32, top: f32, bottom: f32, fade: f32, active: bool) {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let (a, dy) = self.reveal(2);
@@ -1189,7 +1195,10 @@ impl Panel {
         let x1 = x0 + w;
         label(&p, x0, x1, top + 8.0 + dy, "Efecto", None, a);
 
-        let row_h = 34.0;
+        // Con poca altura las filas se estrechan para que los chips de abajo quepan sobre la barra.
+        let cols = if w >= 6.0 * 62.0 + 5.0 * 8.0 { 6 } else { 3 };
+        let chips_h = if cols == 6 { 30.0 } else { 68.0 };
+        let row_h = ((bottom - top - 24.0 - 32.0 - chips_h) / Effect::ALL.len() as f32).clamp(26.0, 40.0);
         let t = self.t();
         let k = self.brightness_k().max(0.25);
         let mut sel_y = 0.0;
@@ -1222,7 +1231,7 @@ impl Panel {
                 (false, false) => "",
             };
             if w > 260.0 {
-                p.text(pos2(x1, cy), Align2::RIGHT_CENTER, tags, prop(SMALL), SEC.gamma_multiply(ra * (0.6 + 0.4 * on.max(h))));
+                p.text(pos2(x1, cy), Align2::RIGHT_CENTER, tags, prop(SMALL), SEC.gamma_multiply(ra * (0.75 + 0.25 * on.max(h))));
             }
             if i + 1 < Effect::ALL.len() {
                 hline(&p, x0 + 40.0, x1, r.bottom(), LINE.gamma_multiply(ra * 0.7));
@@ -1257,7 +1266,6 @@ impl Panel {
             .collect();
         let sel = IDLE.iter().position(|m| *m == self.s.kb_idle_min);
         // Todas en una fila si hay sitio; si no, dos filas de tres (así no se aplastan).
-        let cols = if w >= 6.0 * 62.0 + 5.0 * 8.0 { 6 } else { 3 };
         if let Some(i) = Self::chips(ui, "kb_idle", x0, y0 + 16.0, w, cols, &names, sel, ra, active) {
             self.s.kb_idle_min = IDLE[i];
             self.changed();
@@ -1319,7 +1327,7 @@ impl Panel {
         label(&p, x0, x1, top, "Color", if uses { None } else { Some("No lo usa este efecto") }, a);
 
         let y = top + 24.0;
-        let xs1 = x1 - 32.0;
+        let xs1 = x1 - 28.0;
         let white_c = pos2(x1 - 8.0, y);
 
         // Franja de tonos de 2 px.
@@ -1346,6 +1354,7 @@ impl Panel {
         let wresp = clickable(ui, Rect::from_center_size(white_c, vec2(22.0, 22.0)), Id::new("white"), enabled);
         let is_white = rgb_to_hs(self.s.color).1 < 0.05;
         let wh = ctx.animate_bool_with_time(Id::new("white_h"), enabled && wresp.hovered(), 0.15);
+        p.circle_stroke(white_c, 7.5, hair(1.0, lerp_color(LINE, SEC, wh).gamma_multiply(a)));
         p.circle_filled(white_c, 3.2 + wh, WHITE.gamma_multiply(a));
         if enabled && wresp.clicked() {
             self.s.color = [255, 255, 255];
@@ -1568,10 +1577,14 @@ impl Panel {
             p.text(gc + vec2(0.0, 14.0), Align2::CENTER_CENTER, "%", prop(SMALL), SEC.gamma_multiply(a));
 
             let tx = card.left() + 104.0;
-            spaced(&p, pos2(tx, card.top() + 20.0), Align2::LEFT_CENTER, name, SMALL, SEC.gamma_multiply(a));
+            let name_r = spaced(&p, pos2(tx, card.top() + 20.0), Align2::LEFT_CENTER, name, SMALL, SEC.gamma_multiply(a));
             let usage = if i == 0 { self.sys.cpu } else { self.sys.dgpu };
             let usage_txt = usage.map_or("Uso —".to_string(), |u| format!("Uso {u:.0} %"));
-            p.text(pos2(card.right() - 16.0, card.top() + 20.0), Align2::RIGHT_CENTER, usage_txt, prop(SMALL + 2.0), TEXT2.gamma_multiply(a));
+            // Con la tarjeta estrecha el uso se queda sin sitio junto al nombre: se omite.
+            let usage_w = p.layout_no_wrap(usage_txt.clone(), prop(SMALL + 2.0), WHITE).size().x;
+            if card.right() - 16.0 - usage_w > name_r.right() + 12.0 {
+                p.text(pos2(card.right() - 16.0, card.top() + 20.0), Align2::RIGHT_CENTER, usage_txt, prop(SMALL + 2.0), TEXT2.gamma_multiply(a));
+            }
             let big = if val.is_some() || has > 0.01 { format!("{:.0}", tv) } else { "—".to_string() };
             let tr = p.text(pos2(tx - 2.0, card.top() + 52.0), Align2::LEFT_CENTER, big, thin(BIG), color.gamma_multiply(a));
             p.text(pos2(tr.right() + 4.0, tr.top() + 12.0), Align2::LEFT_CENTER, "°C", prop(MED), SEC.gamma_multiply(a));
@@ -1766,7 +1779,12 @@ impl Panel {
         // Lista de modos.
         let (a, dy) = self.reveal(1);
         label(&p, x0, lx1, top + dy, "Modo de energía", None, a * fade);
-        let row_h = 52.0;
+        // Con poca altura las filas y la comparativa se compactan; con mucha, respiran más.
+        let avail = inner.bottom() - top;
+        let tight = avail < 362.0;
+        let extra = (avail - 370.0).max(0.0);
+        let row_h = if tight { 44.0 } else { 52.0 + (extra * 0.2).min(26.0) };
+        let pitch = if tight { 34.0 } else { 38.0 + (extra * 0.06).min(10.0) };
         let selected = self.s.power.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
         let mut hovered = None;
         for (i, m) in PowerMode::ALL.iter().copied().enumerate() {
@@ -1798,8 +1816,15 @@ impl Panel {
 
             let tx = r.left() + 44.0 + 2.0 * h * (1.0 - on);
             let name_c = lerp_color(lerp_color(TEXT2, WHITE, h * 0.6), WHITE, on);
-            p.text(pos2(tx, r.top() + 18.0), Align2::LEFT_CENTER, m.name(), prop(MED), name_c.gamma_multiply(a));
-            p.text(pos2(tx, r.top() + 36.0), Align2::LEFT_CENTER, m.description(), prop(SMALL + 1.0), SEC.gamma_multiply(a));
+            p.text(pos2(tx, r.top() + row_h * 0.35), Align2::LEFT_CENTER, m.name(), prop(MED), name_c.gamma_multiply(a));
+            // La descripción no puede pasar del círculo de selección.
+            let dmax = r.right() - 32.0 - tx;
+            let dsize = [SMALL + 1.0, SMALL + 0.5, SMALL]
+                .into_iter()
+                .find(|sz| p.layout_no_wrap(m.description().to_string(), prop(*sz), WHITE).size().x <= dmax)
+                .unwrap_or(SMALL);
+            let desc = elide(&p, m.description(), prop(dsize), dmax);
+            p.text(pos2(tx, r.top() + row_h * 0.69), Align2::LEFT_CENTER, desc, prop(dsize), SEC.gamma_multiply(a));
             let dc = pos2(r.right() - 16.0, r.center().y);
             p.circle_stroke(dc, 4.0, hair(1.0, lerp_color(LINE, WHITE, on.max(h * 0.5)).gamma_multiply(a)));
             let k = ease_out_back(on);
@@ -1828,7 +1853,7 @@ impl Panel {
         for (k, name) in ROWS.iter().enumerate() {
             let (ra, rdy) = self.reveal(3 + k);
             let a = ra * fade;
-            let y = top + 30.0 + k as f32 * 38.0 + rdy;
+            let y = top + 30.0 + k as f32 * pitch + rdy;
             p.text(pos2(rx0, y), Align2::LEFT_CENTER, *name, prop(SMALL + 2.0), TEXT2.gamma_multiply(a));
             if let Some(l) = lv {
                 let word = WORDS[(l[k].clamp(1, 5) - 1) as usize];
@@ -1854,7 +1879,7 @@ impl Panel {
         }
         let (ra, rdy) = self.reveal(8);
         let a = ra * fade;
-        let uy = top + 30.0 + 5.0 * 38.0 + rdy;
+        let uy = top + 30.0 + 5.0 * pitch + rdy;
         let use_txt = shown.map_or("Elige un modo para ver qué cambia en el portátil.", |i| power_info(PowerMode::ALL[i]).1);
         p.text(pos2(rx0, uy), Align2::LEFT_CENTER, "Cuándo usarlo", prop(SMALL + 2.0), TEXT2.gamma_multiply(a));
         let galley = p.layout(use_txt.to_string(), prop(SMALL + 1.0), SEC.gamma_multiply(a), x1 - rx0);
@@ -1893,14 +1918,29 @@ impl Panel {
         ];
         let gap = 12.0;
         let cy0 = ly + 18.0;
-        let card_h = (inner.bottom() - cy0).clamp(60.0, 120.0);
+        let card_h = (inner.bottom() - cy0).clamp(60.0, 150.0);
         let card_w = (x1 - x0 - gap * 3.0) / 4.0;
         for (i, (name, big, unit, corner, corner_c, lines)) in cards.iter().enumerate() {
             let rc = Rect::from_min_size(pos2(x0 + i as f32 * (card_w + gap), cy0), vec2(card_w, card_h));
             p.rect_stroke(rc, cr(10.0), hair(1.0, LINE.gamma_multiply(a)), StrokeKind::Inside);
             let pad = 12.0;
-            spaced(&p, pos2(rc.left() + pad, rc.top() + 15.0), Align2::LEFT_CENTER, name, SMALL, SEC.gamma_multiply(a));
-            p.text(pos2(rc.right() - pad, rc.top() + 15.0), Align2::RIGHT_CENTER, corner, prop(SMALL + 1.0), corner_c.gamma_multiply(a));
+            // Nombre y valor comparten línea: si no caben, el valor baja un punto, el nombre pierde el
+            // espaciado y, como último recurso, se recorta.
+            let hp = if card_w < 130.0 { 10.0 } else { pad };
+            let mut cf = SMALL + 1.0;
+            let width_of = |t: &str, size: f32| p.layout_no_wrap(t.to_string(), prop(size), WHITE).size().x;
+            let name_w = name.chars().count() as f32 * TRACK + width_of(name, SMALL);
+            if name_w > card_w - hp * 2.0 - width_of(corner, cf) - 8.0 {
+                cf = SMALL;
+            }
+            let room = card_w - hp * 2.0 - width_of(corner, cf) - 8.0;
+            if name_w <= room {
+                spaced(&p, pos2(rc.left() + hp, rc.top() + 15.0), Align2::LEFT_CENTER, name, SMALL, SEC.gamma_multiply(a));
+            } else {
+                let nm = elide(&p, name, prop(SMALL), room);
+                p.text(pos2(rc.left() + hp, rc.top() + 15.0), Align2::LEFT_CENTER, nm, prop(SMALL), SEC.gamma_multiply(a));
+            }
+            p.text(pos2(rc.right() - hp, rc.top() + 15.0), Align2::RIGHT_CENTER, corner, prop(cf), corner_c.gamma_multiply(a));
             let big_size = (card_h * 0.32).clamp(20.0, 32.0);
             let tr = p.text(pos2(rc.left() + pad - 1.0, rc.bottom() - pad - big_size * 0.5), Align2::LEFT_CENTER, big, thin(big_size), WHITE.gamma_multiply(a));
             p.text(pos2(tr.right() + 4.0, tr.center().y + 3.0), Align2::LEFT_CENTER, *unit, prop(SMALL + 1.0), SEC.gamma_multiply(a));
@@ -2042,22 +2082,44 @@ impl Panel {
         ];
         let (ra, rdy) = self.reveal(1);
         let a = ra * fade;
-        let card = Rect::from_min_max(pos2(x0, inner.top() + 44.0 + rdy), pos2(x1, inner.top() + 120.0 + rdy));
+        // Con poca altura las tarjetas se compactan; con mucha, se estiran.
+        let tight = inner.height() < 410.0;
+        let stretch = (inner.height() - 430.0).max(0.0);
+        let card = Rect::from_min_max(pos2(x0, inner.top() + 44.0 + rdy), pos2(x1, inner.top() + if tight { 116.0 } else { 120.0 } + rdy));
         p.rect_stroke(card, cr(12.0), hair(1.0, LINE.gamma_multiply(a)), StrokeKind::Inside);
-        // El panel ocupa más; el resto, a partes iguales.
+        // Cada dato mide lo que pide su etiqueta o su valor; el panel y la gráfica (textos largos)
+        // se reparten lo que sobra y se recortan si hace falta.
         let pad = 18.0;
         let inner_w = card.width() - pad * 2.0;
-        let weights = [1.7, 1.15, 0.85, 0.75, 0.75, 1.1];
-        let total: f32 = weights.iter().sum();
+        let sep = 20.0;
+        let lab_w = |k: &str| {
+            p.layout_no_wrap(k.to_string(), prop(SMALL), WHITE).size().x + TRACK * k.chars().count() as f32
+        };
+        let val_w = |v: &str, size: f32| p.layout_no_wrap(v.to_string(), prop(size), WHITE).size().x;
+        let flexible = [0usize, 5];
+        let fixed = |size: f32| -> f32 {
+            facts.iter().enumerate().filter(|(i, _)| !flexible.contains(i)).map(|(_, (k, v))| lab_w(k).max(val_w(v, size))).sum::<f32>()
+        };
+        let mut vsize = MED;
+        if inner_w - fixed(vsize) - sep * 5.0 < 200.0 {
+            vsize = MED - 2.0;
+        }
+        let flex_total = (inner_w - fixed(vsize) - sep * 5.0).max(120.0);
         let mut fx = card.left() + pad;
         for (i, (k, v)) in facts.iter().enumerate() {
-            let w = inner_w * weights[i] / total;
+            let w = if i == 0 {
+                flex_total * 0.6
+            } else if i == 5 {
+                flex_total * 0.4
+            } else {
+                lab_w(k).max(val_w(v, vsize))
+            };
             if i > 0 {
-                vline(&p, fx - 10.0, card.top() + 18.0, card.bottom() - 18.0, LINE.gamma_multiply(a));
+                vline(&p, fx - sep / 2.0, card.top() + 18.0, card.bottom() - 18.0, LINE.gamma_multiply(a));
             }
             spaced(&p, pos2(fx, card.top() + 25.0), Align2::LEFT_CENTER, k, SMALL, SEC.gamma_multiply(a));
-            p.text(pos2(fx, card.top() + 50.0), Align2::LEFT_CENTER, elide(&p, v, prop(MED), w - 16.0), prop(MED), TEXT2.gamma_multiply(a));
-            fx += w;
+            p.text(pos2(fx, card.top() + 50.0), Align2::LEFT_CENTER, elide(&p, v, prop(vsize), w), prop(vsize), TEXT2.gamma_multiply(a));
+            fx += w + sep;
         }
 
         // Aclaración: sin MUX la pantalla va por la integrada aunque los juegos usen la NVIDIA.
@@ -2075,8 +2137,8 @@ impl Panel {
         // Dos tarjetas: modo de pantalla | imagen y Windows.
         let (ra, rdy) = self.reveal(2);
         let a = ra * fade;
-        let top = card.bottom() + 34.0 + rdy;
-        let bottom = (top + 250.0).min(inner.bottom());
+        let top = card.bottom() + if tight { 32.0 } else { 34.0 } + rdy;
+        let bottom = (top + if tight { 246.0 } else { 250.0 + stretch.min(130.0) }).min(inner.bottom());
         let half = (x1 - x0 - 16.0) / 2.0;
         let lc = Rect::from_min_max(pos2(x0, top), pos2(x0 + half, bottom));
         let rc = Rect::from_min_max(pos2(x1 - half, top), pos2(x1, bottom));
@@ -2102,7 +2164,15 @@ impl Panel {
             let rows_hz = names.len().div_ceil(cols) as f32;
             let y = y + 14.0 + rows_hz * 38.0 + 18.0;
             spaced(&p, pos2(lx, y), Align2::LEFT_CENTER, "Resolución", SMALL, SEC.gamma_multiply(a));
-            p.text(pos2(lx + lw, y), Align2::RIGHT_CENTER, "Se deshace sola si no confirmas", prop(SMALL), SEC.gamma_multiply(a * 0.8));
+            // Si la aclaración no cabe junto a la etiqueta, va abajo del todo, en su propia línea.
+            let hint = "Se deshace sola si no confirmas";
+            let hint_w = p.layout_no_wrap(hint.to_string(), prop(SMALL), WHITE).size().x;
+            let lab_r = p.layout_no_wrap("Resolución".to_string(), prop(SMALL), WHITE).size().x + TRACK * 10.0;
+            if lw - hint_w >= lab_r + 16.0 {
+                p.text(pos2(lx + lw, y), Align2::RIGHT_CENTER, hint, prop(SMALL), SEC.gamma_multiply(a * 0.8));
+            } else {
+                p.text(pos2(lx, lc.bottom() - 17.0), Align2::LEFT_CENTER, elide(&p, hint, prop(SMALL), lw), prop(SMALL), SEC.gamma_multiply(a * 0.8));
+            }
             let res = info.resolutions(6);
             let names: Vec<String> = res.iter().map(|(w, h)| format!("{w}×{h}")).collect();
             let sel = res.iter().position(|r| *r == (m.w, m.h));
@@ -2426,7 +2496,7 @@ impl eframe::App for Panel {
 
                 // Contenido alineado arriba, con márgenes fijos y ancho máximo.
                 let sw = Self::sidebar_w(screen);
-                let area = Rect::from_min_max(pos2(sw + 32.0, TITLE_H), pos2(screen.right() - 32.0, screen.bottom() - 72.0));
+                let area = Rect::from_min_max(pos2(sw + 32.0, TITLE_H), pos2(screen.right() - 32.0, screen.bottom() - 88.0));
                 let w = area.width().min(1000.0);
                 let inner = Rect::from_min_size(pos2(area.left() + (area.width() - w) / 2.0, area.top()), vec2(w, area.height()));
 
@@ -2736,7 +2806,7 @@ impl Panel {
         let rows = cards.len().div_ceil(cols);
         let top = inner.top() + 84.0;
         let gap = 12.0;
-        let card_h = ((inner.bottom() - top - gap * (rows as f32 - 1.0)) / rows as f32).clamp(84.0, 128.0);
+        let card_h = ((inner.bottom() - top - gap * (rows as f32 - 1.0)) / rows as f32).clamp(84.0, 232.0);
         let card_w = (inner.width() - gap * (cols as f32 - 1.0)) / cols as f32;
         let n = cards.len();
         for (i, c) in cards.iter().enumerate() {
@@ -2750,7 +2820,16 @@ impl Panel {
             p.rect_stroke(r, cr(12.0), hair(1.0, LINE.gamma_multiply(a)), StrokeKind::Inside);
             let pad = 16.0;
             let ly = r.top() + 18.0;
-            spaced(&p, pos2(r.left() + pad, ly), Align2::LEFT_CENTER, &c.label, SMALL, SEC.gamma_multiply(a));
+            // Etiqueta y valor comparten línea: si no caben, la etiqueta se recorta.
+            let corner_w = p.layout_no_wrap(c.corner.clone(), prop(SMALL + 2.0), WHITE).size().x;
+            let lab_room = w - pad * 2.0 - corner_w - 10.0;
+            let lab_w = p.layout_no_wrap(c.label.clone(), prop(SMALL), WHITE).size().x + TRACK * c.label.chars().count() as f32;
+            if lab_w <= lab_room {
+                spaced(&p, pos2(r.left() + pad, ly), Align2::LEFT_CENTER, &c.label, SMALL, SEC.gamma_multiply(a));
+            } else {
+                let lt = elide(&p, &c.label, prop(SMALL), lab_room);
+                p.text(pos2(r.left() + pad, ly), Align2::LEFT_CENTER, lt, prop(SMALL), SEC.gamma_multiply(a));
+            }
             p.text(pos2(r.right() - pad, ly), Align2::RIGHT_CENTER, &c.corner, prop(SMALL + 2.0), c.corner_c.gamma_multiply(a));
             let big_size = (card_h * 0.36).clamp(28.0, BIG);
             let by = r.top() + 18.0 + (card_h - 36.0) * 0.5;
@@ -2758,7 +2837,8 @@ impl Panel {
             if !c.unit.is_empty() {
                 p.text(pos2(tr.right() + 5.0, tr.center().y + 4.0), Align2::LEFT_CENTER, &c.unit, prop(SMALL + 2.0), SEC.gamma_multiply(a));
             }
-            p.text(pos2(r.left() + pad, r.bottom() - 16.0), Align2::LEFT_CENTER, &c.sub, prop(SMALL + 1.0), TEXT2.gamma_multiply(a));
+            let sub = elide(&p, &c.sub, prop(SMALL + 1.0), w - pad * 2.0);
+            p.text(pos2(r.left() + pad, r.bottom() - 16.0), Align2::LEFT_CENTER, sub, prop(SMALL + 1.0), TEXT2.gamma_multiply(a));
             if !c.lines.is_empty() {
                 let sl = Rect::from_min_max(
                     pos2(r.left() + w * 0.5, r.top() + 32.0),
@@ -2790,7 +2870,7 @@ impl Panel {
                 let p = ui.painter().clone();
                 // Fondo oscurecido: tapa el panel y un clic fuera cierra (como «Cancelar»).
                 let back = ui.interact(screen, Id::new("ovl_back"), Sense::click());
-                p.rect_filled(screen, cr(0.0), Color32::from_black_alpha((190.0 * a) as u8));
+                p.rect_filled(screen, cr(0.0), Color32::from_black_alpha((222.0 * a) as u8));
 
                 let (w, h) = (560.0, 452.0);
                 let m = Rect::from_center_size(screen.center() + vec2(0.0, (1.0 - a) * 14.0), vec2(w, h));
@@ -2980,11 +3060,11 @@ p.text(pos2(gr.right() + 12.0, y), Align2::LEFT_CENTER, "Con gráficas", prop(ME
                     };
                     p.text(pos2(pv.left(), pv.bottom() + 14.0), Align2::LEFT_TOP, elide(&p, &note, prop(SMALL + 1.0), pv.width()), prop(SMALL + 1.0), col.gamma_multiply(a));
                     if !busy && !self.fps_pending {
-                        let pb = Rect::from_min_size(pos2(x0, by - 16.0), vec2(132.0, 32.0));
+                        let pb = Rect::from_min_size(pos2(x0, by - 16.0), vec2(108.0, 32.0));
                         let presp = clickable(ui, pb, Id::new("fps_perm"), open);
                         let ph = ctx.animate_bool_with_time(Id::new("fps_perm_h"), open && presp.hovered(), 0.16);
-                        p.rect_stroke(pb, cr(16.0), hair(1.0, lerp_color(SEC, WHITE, ph).gamma_multiply(a)), StrokeKind::Inside);
-                        p.text(pb.center(), Align2::CENTER_CENTER, "Dar permiso", prop(MED), lerp_color(TEXT2, WHITE, ph).gamma_multiply(a));
+                        p.rect_stroke(pb, cr(16.0), hair(1.0, lerp_color(LINE, SEC, ph).gamma_multiply(a)), StrokeKind::Inside);
+                        p.text(pb.center(), Align2::CENTER_CENTER, "Dar permiso", prop(MED), lerp_color(SEC, WHITE, ph).gamma_multiply(a));
                         if open && presp.clicked() {
                             let slot = Arc::new(Mutex::new(None));
                             let s2 = slot.clone();
@@ -3054,7 +3134,10 @@ fn toggle_row(ui: &egui::Ui, id: &str, x0: f32, x1: f32, y: f32, title: &str, de
     let a2 = if on.is_some() { a } else { a * DISABLED };
     p.text(pos2(x0, y + 18.0), Align2::LEFT_CENTER, title, prop(MED), lerp_color(TEXT2, WHITE, h.max(vc * 0.7)).gamma_multiply(a2));
     let desc_max = x1 - x0 - 60.0;
-    p.text(pos2(x0, y + 38.0), Align2::LEFT_CENTER, elide(&p, desc, prop(SMALL + 1.0), desc_max), prop(SMALL + 1.0), SEC.gamma_multiply(a2));
+    // La explicación puede ocupar dos líneas si la columna es estrecha (sin recortar con «…»).
+    let g = p.layout(desc.to_string(), prop(SMALL + 1.0), SEC.gamma_multiply(a2), desc_max);
+    let gy = if g.rows.len() > 1 { y + 30.0 } else { y + 38.0 - g.size().y / 2.0 };
+    p.galley(pos2(x0, gy), g, SEC.gamma_multiply(a2));
     let tr = Rect::from_min_size(pos2(x1 - 34.0, y + 20.0), vec2(34.0, 18.0));
     p.rect_filled(tr, cr(9.0), WHITE.gamma_multiply(vc * a2));
     p.rect_stroke(tr, cr(9.0), hair(1.0, lerp_color(lerp_color(SEC, TEXT2, h), WHITE, vc).gamma_multiply(a2)), StrokeKind::Inside);
@@ -3087,6 +3170,8 @@ impl Panel {
 
         let st = self.ctl_state;
         let gap = 32.0;
+        // Con la ventana alta, las filas se separan un poco más.
+        let step = 64.0 + ((inner.height() - 400.0) / 6.0).clamp(0.0, 12.0);
         let cw = (inner.width() - gap) / 2.0;
         let top = inner.top() + 56.0;
         let cols = [(x0, "Teclado"), (x0 + cw + gap, "Dispositivos")];
@@ -3100,16 +3185,16 @@ impl Panel {
         let mut y = top + 16.0 + rdy;
         let kx = x0;
         let mut keys = None;
-        if toggle_row(ui, "win", kx, kx + cw, y, "Bloquear tecla Windows", "Que no te saque del juego sin querer", st.win_lock, a1, active) {
+        if toggle_row(ui, "win", kx, kx + cw, y, "Bloquear tecla Windows", "Evita salir del juego sin querer", st.win_lock, a1, active) {
             keys = Some((st.fn_lock.unwrap_or(false), !st.win_lock.unwrap_or(false), st.swap.unwrap_or(false)));
         }
-        hline(&p, kx, kx + cw, y + 60.0, LINE.gamma_multiply(a1 * 0.7));
-        y += 64.0;
-        if toggle_row(ui, "fn", kx, kx + cw, y, "Bloquear Fn", "F1–F12 hacen su función especial sin Fn", st.fn_lock, a1, active) {
+        hline(&p, kx, kx + cw, y + step - 4.0, LINE.gamma_multiply(a1 * 0.7));
+        y += step;
+        if toggle_row(ui, "fn", kx, kx + cw, y, "Bloquear Fn", "Las F1–F12 hacen la acción especial sin pulsar Fn", st.fn_lock, a1, active) {
             keys = Some((!st.fn_lock.unwrap_or(false), st.win_lock.unwrap_or(false), st.swap.unwrap_or(false)));
         }
-        hline(&p, kx, kx + cw, y + 60.0, LINE.gamma_multiply(a1 * 0.7));
-        y += 64.0;
+        hline(&p, kx, kx + cw, y + step - 4.0, LINE.gamma_multiply(a1 * 0.7));
+        y += step;
         if toggle_row(ui, "swap", kx, kx + cw, y, "Intercambiar Win y Fn", "Cambia de sitio esas dos teclas", st.swap, a1, active) {
             keys = Some((st.fn_lock.unwrap_or(false), st.win_lock.unwrap_or(false), !st.swap.unwrap_or(false)));
         }
@@ -3128,8 +3213,8 @@ impl Panel {
                 self.ctl_state = c.read();
             }
         }
-        hline(&p, dx, dx + cw, y + 60.0, LINE.gamma_multiply(a2 * 0.7));
-        y += 64.0;
+        hline(&p, dx, dx + cw, y + step - 4.0, LINE.gamma_multiply(a2 * 0.7));
+        y += step;
         if toggle_row(ui, "tp", dx, dx + cw, y, "Touchpad", "Apágalo si juegas con ratón", st.touchpad, a2, active) {
             if let Some(c) = &self.ctl {
                 c.set_touchpad(!st.touchpad.unwrap_or(true));
@@ -3137,8 +3222,8 @@ impl Panel {
                 self.ctl_read = Instant::now() - Duration::from_millis(500);
             }
         }
-        hline(&p, dx, dx + cw, y + 60.0, LINE.gamma_multiply(a2 * 0.7));
-        y += 64.0;
+        hline(&p, dx, dx + cw, y + step - 4.0, LINE.gamma_multiply(a2 * 0.7));
+        y += step;
         if toggle_row(ui, "air", dx, dx + cw, y, "Modo avión", "Apaga el wifi y el bluetooth", st.airplane, a2, active) {
             if let Some(c) = &self.ctl {
                 if !c.set_airplane(!st.airplane.unwrap_or(false)) {
@@ -3154,7 +3239,9 @@ impl Panel {
             Some(e) => format!("No se pueden usar: {e}"),
             None => "Son los mismos interruptores que «Preferencia» del GIGABYTE Control Center. Las teclas Fn siguen funcionando.".to_string(),
         };
-        let ny = top + 16.0 + 3.0 * 64.0 + 18.0;
-        p.text(pos2(x0, ny), Align2::LEFT_CENTER, elide(&p, &note, prop(SMALL + 1.0), inner.width()), prop(SMALL + 1.0), if self.ctl_err.is_some() { ERROR } else { SEC }.gamma_multiply(ra * fade));
+        let ny = top + 16.0 + 3.0 * step + 18.0;
+        let nc = if self.ctl_err.is_some() { ERROR } else { SEC }.gamma_multiply(ra * fade);
+        let ng = p.layout(note, prop(SMALL + 1.0), nc, inner.width());
+        p.galley(pos2(x0, ny - 7.0), ng, nc);
     }
 }

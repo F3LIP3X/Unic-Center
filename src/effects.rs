@@ -1,0 +1,429 @@
+//! Hilo del proceso de fondo: vigila config.json, aplica los ajustes al portátil
+//! y anima todos los efectos de luz (teclado de una zona: un color por fotograma).
+//!
+//! `frame_color` es la misma función que usa la vista previa del panel, así que lo que
+//! se ve en el panel es exactamente lo que hace el teclado.
+
+use crate::dchu::{Dchu, FanMode};
+use crate::fan::{self, Bases, Curves};
+use crate::settings::{self, Effect, PowerMode, Settings, Speed};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TICK: Duration = Duration::from_millis(40); // 25 fotogramas por segundo
+const WATCH_EVERY: Duration = Duration::from_millis(120);
+/// El efecto "temperatura" lee el búfer 12 como mucho una vez por segundo.
+const TEMP_EVERY: Duration = Duration::from_secs(1);
+
+/// Milisegundos desde la última tecla o movimiento de ratón (de cualquier programa).
+fn idle_ms() -> u32 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    if unsafe { GetLastInputInfo(&mut li) } == 0 {
+        return 0;
+    }
+    unsafe { GetTickCount() }.wrapping_sub(li.dwTime)
+}
+
+pub fn start(kb: Dchu) {
+    thread::spawn(move || run(kb));
+}
+
+/// Lo último enviado de ventiladores, energía y batería. Empieza vacío, así que al arrancar
+/// se aplica una vez lo que el usuario haya elegido; lo que siga en None nunca se envía.
+#[derive(Default)]
+struct Applied {
+    fan: Option<(FanMode, Option<Curves>)>,
+    power: Option<PowerMode>,
+    flexi: Option<(bool, u8, u8)>,
+    ramp: Option<Ramp>,
+    /// Filtro cálido enviado y cuándo (Windows quita la rampa al cambiar de modo de pantalla).
+    warmth: Option<(u8, Instant)>,
+    overlay: Option<bool>,
+}
+
+/// Subida progresiva a "máximo": RAMP_STEPS curvas cada vez más altas y después el modo máximo.
+const RAMP_STEPS: u32 = 16;
+const RAMP_EVERY: Duration = Duration::from_millis(500); // 16 × 0,5 s = 8 s
+
+struct Ramp {
+    bases: Bases,
+    /// % de partida de cada ventilador (lo que iban en ese momento).
+    from: (f32, f32),
+    step: u32,
+    next: Instant,
+}
+
+impl Ramp {
+    fn curves(&self) -> Curves {
+        let f = self.step as f32 / RAMP_STEPS as f32;
+        let ease = f * f * (3.0 - 2.0 * f); // suave al empezar y al acabar
+        let d = |from: f32| from + (98.0 - from) * ease;
+        Curves {
+            cpu: fan::ramp_curve(&self.bases.cpu, d(self.from.0)),
+            gpu: fan::ramp_curve(&self.bases.gpu, d(self.from.1)),
+        }
+    }
+}
+
+/// Empieza la subida. Si no se puede (no hay tabla o no pasa la comprobación), va directo a
+/// máximo, que también es seguro, y lo deja escrito en fan-status.txt.
+fn start_ramp(kb: &Dchu) -> Option<Ramp> {
+    let bases = match kb.fan_bases() {
+        Ok(b) => b,
+        Err(e) => {
+            kb.set_fan_mode(FanMode::Max);
+            settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
+            return None;
+        }
+    };
+    let pct = |raw: u8| raw as f32 / 255.0 * 100.0;
+    let from = kb
+        .read_monitor()
+        .map(|r| (pct(r.cpu_duty), pct(r.gpu_duty)))
+        .unwrap_or((0.0, 0.0));
+    let ramp = Ramp { bases, from, step: 1, next: Instant::now() };
+    if let Err(e) = kb.fan_ramp_step(&ramp.bases, &ramp.curves(), true) {
+        kb.set_fan_mode(FanMode::Max);
+        settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
+        return None;
+    }
+    settings::write_fan_status(None);
+    Some(Ramp { next: Instant::now() + RAMP_EVERY, ..ramp })
+}
+
+/// Avanza la subida si toca. Devuelve false cuando ha terminado.
+fn advance_ramp(kb: &Dchu, ramp: &mut Ramp) -> bool {
+    if Instant::now() < ramp.next {
+        return true;
+    }
+    ramp.step += 1;
+    if ramp.step > RAMP_STEPS {
+        kb.set_fan_mode(FanMode::Max);
+        return false;
+    }
+    if let Err(e) = kb.fan_ramp_step(&ramp.bases, &ramp.curves(), false) {
+        kb.set_fan_mode(FanMode::Max);
+        settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
+        return false;
+    }
+    ramp.next = Instant::now() + RAMP_EVERY;
+    true
+}
+
+fn apply_hardware(kb: &Dchu, s: &Settings, last: &mut Applied) {
+    if let Some(f) = s.fan {
+        // La curva solo cuenta en modo personalizado: arrastrar puntos no cambia nada aquí
+        // (el panel solo la guarda al pulsar "aplicar" o al elegir "personalizado").
+        let want = (f, (f == FanMode::Custom).then_some(s.fan_curves));
+        if last.fan != Some(want) {
+            last.ramp = None; // cualquier cambio cancela una subida en curso
+            if f == FanMode::Custom {
+                match kb.set_fan_custom(&s.fan_curves) {
+                    Ok(()) => settings::write_fan_status(None),
+                    Err(e) => settings::write_fan_status(Some(&e)),
+                }
+            } else if f == FanMode::Max {
+                last.ramp = start_ramp(kb);
+            } else {
+                kb.set_fan_mode(f);
+                settings::write_fan_status(None);
+            }
+            last.fan = Some(want);
+        } else if let Some(r) = last.ramp.as_mut() {
+            if !advance_ramp(kb, r) {
+                last.ramp = None;
+            }
+        }
+    }
+    if let Some(p) = s.power {
+        if last.power != Some(p) {
+            kb.set_power_mode(p);
+            last.power = Some(p);
+        }
+    }
+    if let Some(v) = s.flexicharger() {
+        if last.flexi != Some(v) {
+            kb.set_flexicharger(v.0, v.1, v.2);
+            last.flexi = Some(v);
+        }
+    }
+    // Métricas flotantes: se lanzan al activarlas (y al arrancar si estaban activas);
+    // la ventanita se cierra sola al desactivarlas.
+    if last.overlay != Some(s.overlay) {
+        if s.overlay {
+            crate::win::open_overlay();
+        }
+        last.overlay = Some(s.overlay);
+    }
+    // Filtro cálido: solo se toca si alguna vez se activó; activo, se repite cada 10 s.
+    let w = s.warmth.min(3);
+    let due = match last.warmth {
+        None => w > 0,
+        Some((prev, at)) => prev != w || (w > 0 && at.elapsed() >= Duration::from_secs(10)),
+    };
+    if due {
+        crate::display::set_warmth(w);
+        last.warmth = Some((w, Instant::now()));
+    }
+}
+
+fn run(kb: Dchu) {
+    let started = Instant::now();
+    let mut settings = Settings::load();
+    let mut mtime = settings::modified();
+    let mut need_apply = true;
+    let mut last_rgb: Option<[u8; 3]> = None;
+    let mut last_watch = Instant::now();
+    // Al iniciar sesión, la app de Clevo (si sigue instalada) puede pisar el color:
+    // volvemos a aplicar a los 5 y a los 20 segundos.
+    let mut reapply_at = vec![Duration::from_secs(20), Duration::from_secs(5)];
+    let mut applied = Applied::default();
+    // Temperatura del procesador para el efecto "temperatura" (suavizada).
+    let mut temp_target: Option<f32> = None;
+    let mut temp_smooth: Option<f32> = None;
+    let mut last_temp_read: Option<Instant> = None;
+    let mut last_frame = Instant::now();
+    // Luz apagada por no usar el portátil (vuelve con la primera tecla o movimiento).
+    let mut asleep = false;
+
+    loop {
+        if last_watch.elapsed() >= WATCH_EVERY {
+            last_watch = Instant::now();
+            let m = settings::modified();
+            if m != mtime {
+                mtime = m;
+                let fresh = Settings::load();
+                if fresh != settings {
+                    // La luz solo se vuelve a mandar si cambió algo del teclado.
+                    let kb_changed = fresh.effect != settings.effect
+                        || fresh.color != settings.color
+                        || fresh.speed != settings.speed
+                        || fresh.brightness != settings.brightness;
+                    settings = fresh;
+                    need_apply |= kb_changed;
+                }
+            }
+        }
+        // Ventiladores, energía y batería: una orden solo cuando cambia lo elegido.
+        apply_hardware(&kb, &settings, &mut applied);
+
+        if reapply_at.last().is_some_and(|d| started.elapsed() >= *d) {
+            reapply_at.pop();
+            need_apply = true;
+        }
+
+        // Apagado por inactividad.
+        let idle_limit = settings.kb_idle_min as u32 * 60_000;
+        let idle_now = idle_limit > 0 && settings.brightness > 0 && idle_ms() >= idle_limit;
+        if idle_now && !asleep {
+            asleep = true;
+            kb.set_brightness(0);
+        } else if !idle_now && asleep {
+            asleep = false;
+            need_apply = true;
+        }
+        if asleep {
+            need_apply = false;
+            thread::sleep(WATCH_EVERY);
+            continue;
+        }
+
+        if need_apply {
+            need_apply = false;
+            last_rgb = None;
+            // Brillo una vez y después el color (fijo) o los fotogramas (animados).
+            kb.set_brightness(settings.brightness_level());
+            if settings.effect == Effect::Static {
+                let [r, g, b] = settings.color;
+                kb.set_color(r, g, b);
+            }
+        }
+
+        if settings.effect == Effect::Temperature {
+            if last_temp_read.is_none_or(|t| t.elapsed() >= TEMP_EVERY) {
+                last_temp_read = Some(Instant::now());
+                if let Some(t) = kb.read_cpu_temp() {
+                    temp_target = Some(t as f32);
+                }
+            }
+            let dt = last_frame.elapsed().as_secs_f32();
+            if let Some(target) = temp_target {
+                temp_smooth = Some(match temp_smooth {
+                    Some(s) => smooth_toward(s, target, dt),
+                    None => target,
+                });
+            }
+        } else {
+            last_temp_read = None;
+        }
+        last_frame = Instant::now();
+
+        if settings.effect.animated() {
+            let t = started.elapsed().as_secs_f32();
+            let rgb = frame_color(settings.effect, settings.color, settings.speed, t, temp_smooth);
+            if last_rgb != Some(rgb) {
+                kb.set_color(rgb[0], rgb[1], rgb[2]);
+                last_rgb = Some(rgb);
+            }
+            thread::sleep(TICK);
+        } else {
+            thread::sleep(WATCH_EVERY);
+        }
+    }
+}
+
+/// Acerca `cur` a `target` con una constante de tiempo de 1,5 s (sin saltos bruscos).
+pub fn smooth_toward(cur: f32, target: f32, dt: f32) -> f32 {
+    cur + (target - cur) * (1.0 - (-dt / 1.5).exp())
+}
+
+// ------------------------------------------------------------------ efectos
+
+/// Color del teclado en el instante `t` (segundos). `cpu_temp` solo lo usa "temperatura";
+/// sin lectura se queda en un azul tenue.
+pub fn frame_color(effect: Effect, color: [u8; 3], speed: Speed, t: f32, cpu_temp: Option<f32>) -> [u8; 3] {
+    let tint = |k: f32| color.map(|c| scale(c, k));
+    match effect {
+        Effect::Static => color,
+        Effect::Rainbow => hsv_to_rgb((t / speed.rainbow_period()).fract() * 360.0, 1.0, 1.0),
+        Effect::Breathe => tint(breathe(t, speed.breathe_period())),
+        Effect::Heartbeat => tint(heartbeat(t, speed.heartbeat_period())),
+        Effect::Flash => tint(flash(t, speed.flash_period())),
+        Effect::Fire => fire(t),
+        Effect::Aurora => aurora(t, speed.aurora_period()),
+        Effect::Temperature => match cpu_temp {
+            Some(c) => temperature_color(c),
+            None => [0, 30, 110],
+        },
+    }
+}
+
+/// Curva de respiración 0.05..1 con forma de coseno.
+pub fn breathe(t: f32, period: f32) -> f32 {
+    let phase = (t / period).fract() * std::f32::consts::TAU;
+    0.05 + 0.95 * (0.5 - 0.5 * phase.cos())
+}
+
+/// Pulso con subida corta y caída exponencial; `d` en segundos desde el inicio del pulso.
+fn pulse(d: f32, rise: f32, decay: f32) -> f32 {
+    if d < 0.0 {
+        0.0
+    } else if d < rise {
+        let x = d / rise;
+        x * x * (3.0 - 2.0 * x)
+    } else {
+        (-(d - rise) / decay).exp()
+    }
+}
+
+/// Doble latido ("pum-pum") y pausa: 0.06..1.
+pub fn heartbeat(t: f32, period: f32) -> f32 {
+    let d = (t / period).fract() * period;
+    let gap = (period * 0.22).clamp(0.16, 0.26);
+    let a = pulse(d, 0.05, 0.11);
+    let b = 0.75 * pulse(d - gap, 0.05, 0.14);
+    0.06 + 0.94 * a.max(b)
+}
+
+/// Destello seco con caída rápida (≈90 ms): 0.03..1.
+pub fn flash(t: f32, period: f32) -> f32 {
+    let d = (t / period).fract() * period;
+    0.03 + 0.97 * pulse(d, 0.02, 0.09)
+}
+
+/// Ruido suave: suma de senos de frecuencias no múltiplos (sin saltos).
+fn smooth_noise(t: f32, seed: f32) -> f32 {
+    let v = (t * 1.13 + seed).sin() * 0.45
+        + (t * 2.71 + seed * 1.7).sin() * 0.3
+        + (t * 5.37 + seed * 2.3).sin() * 0.17
+        + (t * 9.13 + seed * 3.1).sin() * 0.08;
+    0.5 + 0.5 * v.clamp(-1.0, 1.0)
+}
+
+fn mix(a: [u8; 3], b: [u8; 3], k: f32) -> [u8; 3] {
+    let k = k.clamp(0.0, 1.0);
+    [0, 1, 2].map(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * k).round() as u8)
+}
+
+fn ramp(stops: &[(f32, [u8; 3])], x: f32) -> [u8; 3] {
+    if x <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        if x <= w[1].0 {
+            return mix(w[0].1, w[1].1, (x - w[0].0) / (w[1].0 - w[0].0));
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+/// Fuego: tono entre rojo, naranja y amarillo y brillo que parpadea suavemente.
+pub fn fire(t: f32) -> [u8; 3] {
+    let heat = smooth_noise(t * 1.6, 0.0);
+    let flick = smooth_noise(t * 3.2, 4.0);
+    let c = ramp(&[(0.0, [255, 24, 0]), (0.55, [255, 90, 0]), (1.0, [255, 170, 20])], heat);
+    let k = 0.55 + 0.45 * flick;
+    c.map(|v| scale(v, k))
+}
+
+/// Aurora: cian -> verde -> azul -> violeta -> cian, con paso suave entre colores.
+pub fn aurora(t: f32, period: f32) -> [u8; 3] {
+    const C: [[u8; 3]; 4] = [[0, 230, 210], [40, 255, 90], [0, 90, 255], [150, 40, 255]];
+    let x = (t / period).fract() * 4.0;
+    let i = x.floor() as usize % 4;
+    let f = x.fract();
+    let f = f * f * (3.0 - 2.0 * f);
+    let k = 0.8 + 0.2 * smooth_noise(t * 0.5, 7.0);
+    mix(C[i], C[(i + 1) % 4], f).map(|v| scale(v, k))
+}
+
+/// Azul hasta 45 °C, verde, amarillo y rojo desde 85 °C.
+pub fn temperature_color(c: f32) -> [u8; 3] {
+    ramp(
+        &[(45.0, [0, 80, 255]), (58.0, [0, 255, 70]), (72.0, [255, 210, 0]), (85.0, [255, 0, 0])],
+        c,
+    )
+}
+
+pub fn scale(c: u8, k: f32) -> u8 {
+    (c as f32 * k).round().clamp(0.0, 255.0) as u8
+}
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let f = |u: f32| ((u + m) * 255.0).round().clamp(0.0, 255.0) as u8;
+    [f(r), f(g), f(b)]
+}
+
+/// Inverso aproximado: tono (0..360) y saturación de un color.
+pub fn rgb_to_hs(rgb: [u8; 3]) -> (f32, f32) {
+    let [r, g, b] = rgb.map(|c| c as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    if d <= f32::EPSILON {
+        return (0.0, 0.0);
+    }
+    let h = if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, d / max)
+}

@@ -1,0 +1,36 @@
+{
+  "effect": "Rainbow",
+  "color": [
+    17,
+    0,
+    255
+  ],
+  "speed": "Medium",
+  "brightness": 4,
+  "fan": "Auto",
+  "fan_curves": {
+    "cpu": {
+      "t2": 50,
+      "d2": 50,
+      "t3": 76,
+      "d3": 99
+    },
+    "gpu": {
+      "t2": 72,
+      "d2": 50,
+      "t3": 85,
+      "d3": 99
+    }
+  },
+  "power": "Entertainment",
+  "battery": "Recommended",
+  "charge_start": 70,
+  "charge_stop": 80,
+  "kb_idle_min": 0,
+  "warmth": 0,
+  "overlay": false,
+  "overlay_pos": 6,
+  "overlay_items": 511,
+  "overlay_graphs": true,
+  "overlay_vertical": true
+}

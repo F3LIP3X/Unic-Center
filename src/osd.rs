@@ -130,7 +130,8 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     DeleteDC(old.dc);
                     DeleteObject(old.bmp);
                 }
-                let (dc, bmp) = to_bitmap(w, h, &px);
+                // Sin mapa de bits no se puede enseñar el aviso: se omite (el temporizador lo oculta).
+                let Some((dc, bmp)) = to_bitmap(w, h, &px) else { return };
                 // Si ya se veía otro aviso, este sustituye al anterior sin volver a aparecer.
                 let start = if was_visible {
                     Instant::now() - std::time::Duration::from_secs_f32(FADE_IN)
@@ -203,14 +204,16 @@ fn ease(x: f32) -> f32 {
     1.0 - (1.0 - x).powi(3)
 }
 
-unsafe fn to_bitmap(w: i32, h: i32, px: &[u8]) -> (HDC, HBITMAP) {
-    let (dc, bmp, bits) = dib(w, h);
-    std::ptr::copy_nonoverlapping(px.as_ptr(), bits, px.len());
-    (dc, bmp)
+unsafe fn to_bitmap(w: i32, h: i32, px: &[u8]) -> Option<(HDC, HBITMAP)> {
+    let (dc, bmp, bits) = dib(w, h)?;
+    // Nunca copiar más de lo que cabe en el mapa de bits.
+    let n = px.len().min(w.max(0) as usize * h.max(0) as usize * 4);
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits, n);
+    Some((dc, bmp))
 }
 
 /// DC con un mapa de bits de 32 bits de arriba abajo; devuelve también el puntero a los píxeles.
-unsafe fn dib(w: i32, h: i32) -> (HDC, HBITMAP, *mut u8) {
+unsafe fn dib(w: i32, h: i32) -> Option<(HDC, HBITMAP, *mut u8)> {
     let mut bi: BITMAPINFO = std::mem::zeroed();
     bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bi.bmiHeader.biWidth = w;
@@ -220,9 +223,19 @@ unsafe fn dib(w: i32, h: i32) -> (HDC, HBITMAP, *mut u8) {
     bi.bmiHeader.biCompression = BI_RGB;
     let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
     let dc = CreateCompatibleDC(std::ptr::null_mut());
+    if dc.is_null() {
+        return None;
+    }
     let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+    if bmp.is_null() || bits.is_null() {
+        if !bmp.is_null() {
+            DeleteObject(bmp);
+        }
+        DeleteDC(dc);
+        return None;
+    }
     SelectObject(dc, bmp);
-    (dc, bmp, bits.cast())
+    Some((dc, bmp, bits.cast()))
 }
 
 // ---------------------------------------------------------------- dibujo
@@ -463,7 +476,8 @@ pub fn render(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
 /// Texto con GDI en un mapa aparte: título en rojo y subtítulo en verde (suavizado en gris).
 fn text_mask(osd: &Osd, s: f32, w: i32, h: i32) -> Vec<u8> {
     unsafe {
-        let (dc, bmp, bits) = dib(w, h);
+        // Sin mapa de bits no hay texto: el aviso sale solo con el icono.
+        let Some((dc, bmp, bits)) = dib(w, h) else { return vec![0u8; (w.max(0) * h.max(0) * 4) as usize] };
         let font = |size: f32, weight: i32| {
             CreateFontW(-(size * s).round() as i32, 0, 0, 0, weight, 0, 0, 0, 0, 0, 0, ANTIALIASED_QUALITY as u32, 0, wide("Segoe UI").as_ptr())
         };

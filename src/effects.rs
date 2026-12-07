@@ -7,10 +7,17 @@
 use crate::dchu::{Dchu, FanMode};
 use crate::fan::{self, Bases, Curves};
 use crate::settings::{self, Effect, PowerMode, Settings, Speed};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TICK: Duration = Duration::from_millis(40); // 25 fotogramas por segundo
+/// Efectos suaves (arcoíris, respiración, aurora, fuego, temperatura): ~14 envíos por segundo.
+const SMOOTH_TICK: Duration = Duration::from_millis(70);
+/// Un hueco mayor que esto entre vueltas del bucle significa que el equipo estuvo suspendido.
+const SLEEP_GAP: Duration = Duration::from_secs(5);
+/// Tras reanudar, el firmware puede seguir iniciándose: se reenvía todo otra vez a los 3 s.
+const RESUME_REAPPLY: Duration = Duration::from_secs(3);
 const WATCH_EVERY: Duration = Duration::from_millis(120);
 /// El efecto "temperatura" lee el búfer 12 como mucho una vez por segundo.
 const TEMP_EVERY: Duration = Duration::from_secs(1);
@@ -41,7 +48,16 @@ struct Applied {
     /// Filtro cálido enviado y cuándo (Windows quita la rampa al cambiar de modo de pantalla).
     warmth: Option<(u8, Instant)>,
     overlay: Option<bool>,
+    /// No reintentar antes de esta hora tras un fallo del límite de carga / del filtro cálido.
+    flexi_retry: Option<Instant>,
+    warmth_retry: Option<Instant>,
 }
+
+/// Espera entre reintentos cuando una orden falla.
+const RETRY_EVERY: Duration = Duration::from_secs(30);
+
+/// Lo pone la bandeja al volver de suspensión (WM_POWERBROADCAST).
+pub static RESUMED: AtomicBool = AtomicBool::new(false);
 
 /// Subida progresiva a "máximo": RAMP_STEPS curvas cada vez más altas y después el modo máximo.
 const RAMP_STEPS: u32 = 16;
@@ -144,9 +160,14 @@ fn apply_hardware(kb: &Dchu, s: &Settings, last: &mut Applied) {
         }
     }
     if let Some(v) = s.flexicharger() {
-        if last.flexi != Some(v) {
-            kb.set_flexicharger(v.0, v.1, v.2);
-            last.flexi = Some(v);
+        let wait_over = last.flexi_retry.is_none_or(|t| Instant::now() >= t);
+        if last.flexi != Some(v) && wait_over {
+            if kb.set_flexicharger(v.0, v.1, v.2) {
+                last.flexi = Some(v);
+                last.flexi_retry = None;
+            } else {
+                last.flexi_retry = Some(Instant::now() + RETRY_EVERY);
+            }
         }
     }
     // Métricas flotantes: se lanzan al activarlas (y al arrancar si estaban activas);
@@ -163,10 +184,22 @@ fn apply_hardware(kb: &Dchu, s: &Settings, last: &mut Applied) {
         None => w > 0,
         Some((prev, at)) => prev != w || (w > 0 && at.elapsed() >= Duration::from_secs(10)),
     };
-    if due {
-        crate::display::set_warmth(w);
-        last.warmth = Some((w, Instant::now()));
+    if due && last.warmth_retry.is_none_or(|t| Instant::now() >= t) {
+        if crate::display::set_warmth(w) {
+            last.warmth = Some((w, Instant::now()));
+            last.warmth_retry = None;
+        } else {
+            last.warmth_retry = Some(Instant::now() + RETRY_EVERY);
+        }
     }
+}
+
+/// Tras reanudar: olvida lo enviado para que se reenvíe todo (ventiladores, energía, batería,
+/// filtro cálido) y marca la luz para reaplicar. No toca `overlay` (no reabrir la ventanita).
+fn resume_all(applied: &mut Applied, need_apply: &mut bool) {
+    let overlay = applied.overlay;
+    *applied = Applied { overlay, ..Applied::default() };
+    *need_apply = true;
 }
 
 fn run(kb: Dchu) {
@@ -187,8 +220,25 @@ fn run(kb: Dchu) {
     let mut last_frame = Instant::now();
     // Luz apagada por no usar el portátil (vuelve con la primera tecla o movimiento).
     let mut asleep = false;
+    let mut prev_rgb: Option<[u8; 3]> = None;
+    // Detección de suspensión: hueco de reloj entre vueltas (Instant y hora de pared).
+    let mut tick_at = Instant::now();
+    let mut wall_at = SystemTime::now();
+    let mut resume_at: Option<Instant> = None;
 
     loop {
+        let gap_inst = tick_at.elapsed();
+        let gap_wall = wall_at.elapsed().unwrap_or_default();
+        tick_at = Instant::now();
+        wall_at = SystemTime::now();
+        if gap_inst > SLEEP_GAP || gap_wall > SLEEP_GAP || RESUMED.swap(false, Ordering::SeqCst) {
+            resume_at = Some(Instant::now() + RESUME_REAPPLY);
+            resume_all(&mut applied, &mut need_apply);
+        }
+        if resume_at.is_some_and(|t| Instant::now() >= t) {
+            resume_at = None;
+            resume_all(&mut applied, &mut need_apply);
+        }
         if last_watch.elapsed() >= WATCH_EVERY {
             last_watch = Instant::now();
             let m = settings::modified();
@@ -263,11 +313,21 @@ fn run(kb: Dchu) {
         if settings.effect.animated() {
             let t = started.elapsed().as_secs_f32();
             let rgb = frame_color(settings.effect, settings.color, settings.speed, t, temp_smooth);
-            if last_rgb != Some(rgb) {
+            // Efectos suaves: cambios de 1-2 niveles no se notan y cada envío es una llamada
+            // al controlador, así que se saltan; si el color deja de moverse (igual que el
+            // fotograma anterior) se envía siempre, para que el valor final sea exacto.
+            let smooth = !matches!(settings.effect, Effect::Heartbeat | Effect::Flash);
+            let far = last_rgb.is_none_or(|l| {
+                let d = (0..3).map(|i| (l[i] as i16 - rgb[i] as i16).abs()).max().unwrap_or(0);
+                d > 2 || !smooth
+            });
+            let settled = prev_rgb == Some(rgb);
+            if last_rgb != Some(rgb) && (far || settled) {
                 kb.set_color(rgb[0], rgb[1], rgb[2]);
                 last_rgb = Some(rgb);
             }
-            thread::sleep(TICK);
+            prev_rgb = Some(rgb);
+            thread::sleep(if smooth { SMOOTH_TICK } else { TICK });
         } else {
             thread::sleep(WATCH_EVERY);
         }

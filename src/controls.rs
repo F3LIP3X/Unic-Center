@@ -62,7 +62,7 @@ impl Controls {
 
     fn app(&self, a: i32, b: i32) -> u8 {
         let mut buf = [0u8; 4096];
-        unsafe { (self.read_app)(a, b, 1, buf.as_mut_ptr()) };
+        crate::dchu::locked(|| unsafe { (self.read_app)(a, b, 1, buf.as_mut_ptr()) });
         buf[0]
     }
 
@@ -86,19 +86,19 @@ impl Controls {
         input[0] = 25;
         input[1..4].copy_from_slice(&v);
         let mut out = vec![0u8; 4096];
-        unsafe {
+        crate::dchu::locked(|| unsafe {
             (self.write_app)(1, 36, 3, store.as_mut_ptr());
             (self.set_ex)(4, input.as_ptr(), 256, out.as_mut_ptr());
-        }
+        });
     }
 
     pub fn set_camera(&self, on: bool) {
         let mut b = [on as u8, 0, 0, 0];
         let v = (on as u32).to_le_bytes();
-        unsafe {
+        crate::dchu::locked(|| unsafe {
             (self.write_app)(1, 6, 1, b.as_mut_ptr());
             (self.set)(34, v.as_ptr(), 4);
-        }
+        });
     }
 
     pub fn set_touchpad(&self, on: bool) {
@@ -106,7 +106,7 @@ impl Controls {
             press_touchpad_toggle();
         }
         let mut b = [on as u8, 0, 0, 0];
-        unsafe { (self.write_app)(1, 10, 1, b.as_mut_ptr()) };
+        crate::dchu::locked(|| unsafe { (self.write_app)(1, 10, 1, b.as_mut_ptr()) });
     }
 
     /// Devuelve false si falta InsydeAirplanemodehid.dll.
@@ -114,11 +114,11 @@ impl Controls {
         let Some((_, f)) = &self.air else { return false };
         let sub = [on as u8, 0, 0, 26];
         let zero = [0u8; 4];
-        unsafe {
+        crate::dchu::locked(|| unsafe {
             (self.set)(121, sub.as_ptr(), 4);
             f(on as i32);
             (self.set)(109, zero.as_ptr(), 4);
-        }
+        });
         true
     }
 }

@@ -66,9 +66,43 @@ static FAN_RESTORE: OnceLock<(SetDchuData, Option<WriteAppSettingsFn>)> = OnceLo
 /// El último modo enviado fue "máximo" o "personalizado".
 static FAN_NEEDS_RESTORE: AtomicBool = AtomicBool::new(false);
 
-fn locked<R>(f: impl FnOnce() -> R) -> R {
+/// Manejador (como usize, para poder guardarlo en un static) del mutex con nombre que
+/// comparten los procesos de la app (fondo, panel, overlay): el EC solo admite una orden a la vez.
+static EC_MUTEX: OnceLock<usize> = OnceLock::new();
+
+fn ec_mutex() -> Option<*mut std::ffi::c_void> {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let h = *EC_MUTEX.get_or_init(|| {
+        let name: Vec<u16> = "Local\\TecladoRGB.ec".encode_utf16().chain(Some(0)).collect();
+        unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as usize }
+    });
+    (h != 0).then_some(h as *mut std::ffi::c_void)
+}
+
+/// Toma el mutex entre procesos (espera `ms` como mucho). Devuelve el manejador si lo tiene.
+/// WAIT_ABANDONED (otro proceso murió con él) cuenta como tomado.
+fn named_acquire(ms: u32) -> Option<*mut std::ffi::c_void> {
+    use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    let h = ec_mutex()?;
+    let r = unsafe { WaitForSingleObject(h, ms) };
+    (r == WAIT_OBJECT_0 || r == WAIT_ABANDONED).then_some(h)
+}
+
+fn named_release(h: Option<*mut std::ffi::c_void>) {
+    if let Some(h) = h {
+        unsafe { windows_sys::Win32::System::Threading::ReleaseMutex(h) };
+    }
+}
+
+/// Ejecuta una llamada a la DLL con el cerrojo del proceso y el mutex entre procesos.
+/// Si el mutex no se consigue en 2 s (algo colgado), sigue sin él para no bloquear la app.
+pub(crate) fn locked<R>(f: impl FnOnce() -> R) -> R {
     let _g = EC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    f()
+    let h = named_acquire(2000);
+    let r = f();
+    named_release(h);
+    r
 }
 
 /// Valor de 4 bytes en little endian con la subfunción en el byte 3.
@@ -279,11 +313,15 @@ impl Dchu {
             (self.set)(CMD_FAN_TABLE, table.as_ptr(), 256);
             if let (Some(r), Some(w)) = (self.read_app, self.write_app) {
                 let mut raw = vec![0u8; 4096];
-                r(4, 0, 256, raw.as_mut_ptr());
-                let mut store = [0u8; 256];
-                store.copy_from_slice(&raw[..256]);
-                fan::patch_app_settings(&mut store, &bases, curves, FanMode::Custom.value());
-                w(4, 0, 256, store.as_ptr());
+                // Solo se escribe si la lectura salió bien (código >= 0 y datos no vacíos):
+                // si no, se pisarían con ceros otros ajustes del firmware.
+                let ok = r(4, 0, 256, raw.as_mut_ptr()) >= 0 && raw[..256].iter().any(|&b| b != 0);
+                if ok {
+                    let mut store = [0u8; 256];
+                    store.copy_from_slice(&raw[..256]);
+                    fan::patch_app_settings(&mut store, &bases, curves, FanMode::Custom.value());
+                    w(4, 0, 256, store.as_ptr());
+                }
             }
             send_sub(self.set, SUB_FAN_MODE, FanMode::Custom.value() as u32);
             if let Some(w) = self.write_app {
@@ -362,10 +400,8 @@ impl Dchu {
         input[2] = start;
         input[3] = stop;
         let mut out = vec![0u8; 4096];
-        locked(|| unsafe {
-            ex(CMD_PACKAGE_RW, input.as_ptr(), 256, out.as_mut_ptr());
-        });
-        true
+        // La DLL devuelve un código negativo si falla (no hay documentación del valor exacto).
+        locked(|| unsafe { ex(CMD_PACKAGE_RW, input.as_ptr(), 256, out.as_mut_ptr()) >= 0 })
     }
 }
 
@@ -390,6 +426,8 @@ pub fn restore_fan_auto() -> bool {
             Err(std::sync::TryLockError::WouldBlock) => break None,
         }
     };
+    // Mismo mutex entre procesos, con espera corta; si no se consigue, se sigue igualmente.
+    let named = named_acquire(300);
     unsafe {
         send_sub(set, SUB_FAN_MODE, FanMode::Auto.value() as u32);
         if let Some(w) = write {
@@ -397,6 +435,7 @@ pub fn restore_fan_auto() -> bool {
             w(4, 5, 1, b.as_ptr());
         }
     }
+    named_release(named);
     drop(guard);
     true
 }
@@ -467,7 +506,7 @@ impl Monitor {
                 .get(b"GetDCHU_Data_Buffer\0")
                 .map_err(|e| format!("GetDCHU_Data_Buffer: {e}"))?;
             let get = *sym;
-            let ex = lib.get::<SetDchuDataEx>(b"SetDCHU_DataEx ").ok().map(|s| *s);
+            let ex = lib.get::<SetDchuDataEx>(b"SetDCHU_DataEx\0").ok().map(|s| *s);
             Ok(Monitor { _lib: lib, get, ex })
         }
     }

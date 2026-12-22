@@ -1,42 +1,120 @@
-# Unic Center 1.0 · F3LIP3X
+<div align="center">
 
-App propia para el **Gigabyte G5 KF** (portátil Clevo) que sustituye a las apps de Clevo y Gigabyte:
+# Unic Center
 
-- luz RGB del teclado: efectos, brillo y apagado por inactividad;
-- ventiladores: automático, máximo y curva propia;
-- modos de energía y límite de carga de la batería;
-- pantalla: frecuencia, resolución, brillo y filtro cálido;
-- controles: bloqueo de Fn y de Win, cámara, touchpad y modo avión;
-- métricas con ventana flotante (CPU, GPU, FPS...);
-- teclas Fn con avisos propios en pantalla.
+**Un solo panel, ligero y en español, para el portátil Gigabyte G5 KF.**<br>
+Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las apps de Clevo ni de Gigabyte.
 
-## Instalar después de formatear
+[![Descargar](https://img.shields.io/github/v/release/F3LIP3X/Unic-Center?label=Descargar&style=for-the-badge&color=00c853)](https://github.com/F3LIP3X/Unic-Center/releases/latest)
+![Windows 11](https://img.shields.io/badge/Windows-11-0078d4?style=for-the-badge)
+![Rust](https://img.shields.io/badge/Rust-egui-b7410e?style=for-the-badge)
 
-1. **Driver de Clevo.** Necesitas el dispositivo «Acpi Bridge» y el servicio `CCDCHUService`. Suelen llegar solos por Windows Update. Si no, búscalos en *Configuración > Windows Update > Opciones avanzadas > Actualizaciones opcionales > Controladores*, o en la web de soporte de Gigabyte para el G5 KF.
-2. Descarga este repositorio.
-3. Haz clic derecho en **`instalar.ps1`** y elige **Ejecutar con PowerShell**. El script:
-   - comprueba el driver;
-   - quita la app de Clevo (FnKey) si ha vuelto, porque se quedaría las teclas Fn;
-   - copia el programa y las DLL a `%LOCALAPPDATA%\TecladoRGB`;
-   - restaura tus ajustes;
-   - activa el arranque con Windows y abre la app.
-4. Para ver los FPS: en *Métricas* pulsa *Configurar* (ventana «Métricas flotantes»), marca *FPS* y pulsa *Dar permiso*; después cierra sesión y vuelve a entrar.
+<img src="docs/paseo.webp" width="860" alt="Recorrido por las páginas de Unic Center">
 
-No necesitas compilar nada: `dist\Unic Center.exe` ya está listo.
+</div>
 
-## Compilar (solo si cambias el código)
+## Qué hace
 
-Ejecuta `compilar.ps1`. Instala Rust (toolchain GNU) y MinGW con winget si faltan, compila y deja el `.exe` en `dist\`. Después ejecuta `instalar.ps1`.
+| | |
+|---|---|
+| **Teclado** | 8 efectos de luz, color, velocidad, brillo y apagado por inactividad |
+| **Ventiladores** | Automático, máximo o tu propia curva para procesador y gráfica |
+| **Rendimiento** | 4 modos de energía, con lo que cambia en cada uno |
+| **Batería** | Límite de carga para que dure más años |
+| **Pantalla** | Frecuencia, resolución, brillo, filtro cálido y tema de Windows |
+| **Controles** | Bloqueo de Win y de Fn, cámara, touchpad y modo avión |
+| **Métricas** | CPU, gráficas, memoria, disco, red y FPS, también flotando sobre los juegos |
 
-## Qué hay en cada carpeta
+## Instalar
+
+1. Descarga **`Unic-Center-Setup-1.0.0.exe`** desde [Releases](https://github.com/F3LIP3X/Unic-Center/releases/latest).
+2. Ábrelo y sigue los pasos. No necesita permisos de administrador.
+3. Unic Center queda en la bandeja, junto al reloj.
+
+> [!NOTE]
+> El instalador no está firmado, así que Windows puede mostrar «Windows protegió su PC». Para continuar, pulsa **Más información > Ejecutar de todas formas**.
+
+> [!WARNING]
+> Solo está probado en el **Gigabyte G5 KF**. Controla ventiladores y energía a través del firmware de Clevo: en otro modelo puede no funcionar o comportarse de otra manera.
+
+**Hace falta el driver de Clevo** (dispositivo «Acpi Bridge» y servicio `CCDCHUService`). Suele llegar por Windows Update; si falta, el instalador avisa. Búscalo en *Windows Update > Opciones avanzadas > Actualizaciones opcionales > Controladores* o en la web de soporte de Gigabyte.
+
+## Míralo por dentro
+
+### Teclado
+
+Los efectos se ven en el panel antes de enviarlos al teclado.
+
+<img src="docs/efectos.webp" width="860" alt="Efectos del teclado: arcoíris, respirar, latido, destello, fuego y aurora">
+
+### Ventiladores
+
+Arrastra los puntos para dibujar la curva. A partir de 85 °C siempre van al 99 % o más, y al salir de la app vuelven a automático.
+
+<img src="docs/ventiladores.png" width="860" alt="Página Ventiladores con la curva personalizada">
+
+### Rendimiento y batería
+
+| Rendimiento | Batería |
+|---|---|
+| <img src="docs/rendimiento.png" alt="Modos de energía"> | <img src="docs/bateria.png" alt="Límite de carga"> |
+
+### Pantalla y controles
+
+Si una resolución nueva no se ve bien, se deshace sola.
+
+| Pantalla | Controles |
+|---|---|
+| <img src="docs/pantalla.png" alt="Frecuencia, resolución y brillo"> | <img src="docs/controles.png" alt="Interruptores de teclado y dispositivos"> |
+
+### Métricas
+
+| En el panel | Flotando sobre los juegos |
+|---|---|
+| <img src="docs/metricas.png" alt="Página Métricas"> | <img src="docs/metricas-flotantes.png" alt="Configuración de las métricas flotantes"> |
+
+Para ver los **FPS**: *Métricas > Configurar*, marca *FPS*, pulsa *Dar permiso* y después cierra sesión y vuelve a entrar.
+
+### Avisos de las teclas Fn
+
+<img src="docs/avisos-fn.png" width="640" alt="Avisos de cámara, modo avión, luz del teclado, ventiladores, touchpad y Bloq Mayús">
+
+> [!IMPORTANT]
+> **En pruebas.** En algunos arranques las pulsaciones de las teclas Fn no llegan a la app y el aviso no sale. La 1.0.0 incluye un posible arreglo, todavía sin confirmar en el portátil.
+
+## Preguntas rápidas
+
+**¿Cómo la cierro del todo?** Clic derecho en el icono de la bandeja > *Salir*. Los ventiladores vuelven a automático.
+
+**¿Dónde están mis ajustes?** En `%APPDATA%\TecladoRGB\config.json`. Se conservan al actualizar y al desinstalar.
+
+**¿Choca con la app de Clevo?** Sí: FnKey se queda las teclas Fn. Si la tienes, el instalador ofrece quitarla.
+
+<details>
+<summary><b>Compilar desde el código</b></summary>
+
+<br>
+
+```powershell
+powershell -ExecutionPolicy Bypass -File compilar.ps1   # deja el .exe en dist\
+powershell -ExecutionPolicy Bypass -File instalar.ps1   # lo instala en este PC
+```
+
+`compilar.ps1` instala Rust (toolchain GNU) y MinGW con winget si faltan. `instalar.ps1` además quita FnKey si está y, si no tienes ajustes, copia los de `config\config.json`.
+
+Para generar el instalador hace falta [Inno Setup 6](https://jrsoftware.org/isinfo.php): `ISCC.exe instalador\unic-center.iss`
 
 | Carpeta | Contenido |
 |---|---|
 | `src/` | Código (Rust, egui) |
-| `dist/` | Ejecutable listo para instalar |
-| `vendor/` | `InsydeDCHU.dll` e `InsydeAirplanemodehid.dll`, las DLL de Clevo con las que la app habla con el portátil |
-| `config/` | Copia de tus ajustes (`%APPDATA%\TecladoRGB\config.json`) |
+| `dist/` | Ejecutable ya compilado |
+| `vendor/` | DLL de Clevo/Insyde con las que la app habla con el portátil |
+| `config/` | Copia de ajustes que restaura `instalar.ps1` |
+| `instalador/` | Script de Inno Setup |
+| `docs/` | Imágenes de este README |
 
-Para guardar tus ajustes actuales antes de formatear, copia `%APPDATA%\TecladoRGB\config.json` encima de `config\config.json`.
+</details>
 
-> Las DLL de `vendor/` son propiedad de Clevo/Insyde; se incluyen solo para que la app funcione en este portátil.
+---
+
+Hecho por **F3LIP3X**. Proyecto personal, sin relación con Gigabyte, Clevo ni Insyde. Las DLL de `vendor/` son propiedad de Clevo/Insyde y se incluyen solo para que la app funcione.

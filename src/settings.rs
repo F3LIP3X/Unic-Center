@@ -284,11 +284,40 @@ pub fn log_line(code: u32, what: &str) {
     }
 }
 
+/// Turno entre procesos para leer, cambiar y guardar config.json sin pisarse (fondo y panel).
+struct ConfigLock(*mut std::ffi::c_void);
+
+impl ConfigLock {
+    fn take() -> Self {
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name: Vec<u16> = "Local\\TecladoRGB.cfg".encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if !h.is_null() {
+                // Si algo se cuelga con él, se sigue igualmente: es mejor que bloquear la app.
+                WaitForSingleObject(h, 1000);
+            }
+            ConfigLock(h)
+        }
+    }
+}
+
+impl Drop for ConfigLock {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// Guarda una copia del config.json que no se pudo leer, antes de que un guardado lo pise.
 /// Devuelve la ruta de la copia (None si ya estaba copiado o no se pudo).
-fn backup_bad(p: &Path, text: &str) -> Option<PathBuf> {
+fn backup_bad(p: &Path, text: &[u8]) -> Option<PathBuf> {
     let bad = p.with_file_name("config.bad.json");
-    let target = match std::fs::read_to_string(&bad) {
+    let target = match std::fs::read(&bad) {
         Ok(old) if old == text => return None, // ya está copiado
         Ok(_) => {
             let secs = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -313,28 +342,52 @@ impl Settings {
     }
 
     /// Lee un config.json: si no existe, valores por defecto; si no se entiende, guarda una
-    /// copia aparte (config.bad.json) y devuelve los valores por defecto.
-    pub fn load_from(p: &Path) -> Self {
-        let Ok(text) = std::fs::read_to_string(p) else { return Settings::default() };
-        match serde_json::from_str::<Settings>(&text) {
+    /// copia aparte (config.bad.json) y devuelve los valores por defecto. Si existe pero no se
+    /// puede leer (antivirus, copia de seguridad...) devuelve un error: quien llama conserva lo
+    /// que tenía y no guarda nada encima.
+    pub fn load_from(p: &Path) -> Result<Self, String> {
+        let mut tries = 0;
+        let raw = loop {
+            match std::fs::read(p) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Settings::default()),
+                Err(e) if tries >= 4 => return Err(format!("No se puede leer config.json: {e}")),
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20 * tries));
+                }
+            }
+        };
+        // Algunos editores añaden una marca BOM al principio.
+        let text = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+        Ok(match serde_json::from_slice::<Settings>(text) {
             Ok(mut s) => {
                 s.sanitize();
                 s
             }
             Err(e) => {
                 static WARNED: AtomicBool = AtomicBool::new(false);
-                let saved = backup_bad(p, &text);
+                let saved = backup_bad(p, &raw);
                 if !WARNED.swap(true, Ordering::Relaxed) {
                     let dest = saved.map(|d| d.display().to_string()).unwrap_or_else(|| "sin copia nueva".into());
                     log_line(0, &format!("config.json ilegible ({e}); copia en {dest}; se usan los valores por defecto"));
                 }
                 Settings::default()
             }
-        }
+        })
     }
 
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self, String> {
         Self::load_from(&path())
+    }
+
+    /// Lee, cambia y guarda en un solo turno. Si no se puede leer o guardar no se toca el archivo.
+    pub fn update(change: impl FnOnce(&mut Settings)) -> Result<Settings, String> {
+        let _turn = ConfigLock::take();
+        let mut s = Self::load()?;
+        change(&mut s);
+        s.save()?;
+        Ok(s)
     }
 
     /// Escribe en un temporal propio de este proceso y lo renombra encima (el fondo, el panel
@@ -363,9 +416,12 @@ impl Settings {
         false
     }
 
-    pub fn save(&self) {
-        if !self.save_to(&path()) {
+    fn save(&self) -> Result<(), String> {
+        if self.save_to(&path()) {
+            Ok(())
+        } else {
             log_line(0, "no pude guardar config.json");
+            Err("No se han podido guardar los ajustes (config.json)".into())
         }
     }
 
@@ -426,7 +482,7 @@ mod tests {
         let dir = temp_dir("clamp");
         let p = dir.join("config.json");
         std::fs::write(&p, json).unwrap();
-        let s = Settings::load_from(&p);
+        let s = Settings::load_from(&p).unwrap();
         assert_eq!(s.brightness, 4);
         assert_eq!(s.charge_start, 40);
         assert_eq!(s.charge_stop, 100);
@@ -442,12 +498,12 @@ mod tests {
         let dir = temp_dir("bad");
         let p = dir.join("config.json");
         std::fs::write(&p, "{ esto no es json").unwrap();
-        assert_eq!(Settings::load_from(&p), Settings::default());
+        assert_eq!(Settings::load_from(&p).unwrap(), Settings::default());
         assert_eq!(std::fs::read_to_string(dir.join("config.bad.json")).unwrap(), "{ esto no es json");
         // Un guardado posterior ya no pierde nada.
         assert!(Settings::default().save_to(&p));
         assert!(std::fs::read_to_string(dir.join("config.bad.json")).is_ok());
-        assert_eq!(Settings::load_from(&p), Settings::default());
+        assert_eq!(Settings::load_from(&p).unwrap(), Settings::default());
         // Ningún temporal queda suelto.
         let tmps = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "tmp")).count();
         assert_eq!(tmps, 0);
@@ -455,10 +511,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_is_default_but_unreadable_is_error() {
+        let dir = temp_dir("unreadable");
+        assert_eq!(Settings::load_from(&dir.join("no-existe.json")).unwrap(), Settings::default());
+        // Una carpeta con ese nombre existe pero no se puede leer como archivo.
+        assert!(Settings::load_from(&dir).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_file_is_error() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("locked");
+        let p = dir.join("config.json");
+        assert!(Settings { brightness: 1, ..Settings::default() }.save_to(&p));
+        let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        assert!(Settings::load_from(&p).is_err());
+        drop(hold);
+        assert_eq!(Settings::load_from(&p).unwrap().brightness, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn bom_and_utf16() {
+        let dir = temp_dir("bom");
+        let p = dir.join("config.json");
+        std::fs::write(&p, b"\xEF\xBB\xBF{\"brightness\":2}").unwrap();
+        assert_eq!(Settings::load_from(&p).unwrap().brightness, 2);
+        // UTF-16 no se entiende: se guarda una copia antes de usar los valores por defecto.
+        let raw: Vec<u8> = "{\"brightness\":2}".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&p, &raw).unwrap();
+        assert_eq!(Settings::load_from(&p).unwrap(), Settings::default());
+        assert_eq!(std::fs::read(dir.join("config.bad.json")).unwrap(), raw);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn roundtrip() {
-        let mut s = Settings::default();
-        s.effect = Effect::Aurora;
-        s.fan = Some(FanMode::Custom);
+        let s = Settings { effect: Effect::Aurora, fan: Some(FanMode::Custom), ..Settings::default() };
         let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
     }

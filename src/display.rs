@@ -200,8 +200,9 @@ fn pnp_maker(e: &[u8]) -> &'static str {
     }
 }
 
-/// Cambia resolución y hercios de la pantalla principal (y lo guarda en el registro).
-pub fn set_mode(info: &Info, m: Mode) -> Result<(), String> {
+/// Cambia resolución y hercios de la pantalla principal. Con `persist` queda guardado; sin él es
+/// una prueba: Windows vuelve al modo guardado al reiniciar aunque la app se cierre de golpe.
+pub fn set_mode(info: &Info, m: Mode, persist: bool) -> Result<(), String> {
     unsafe {
         let mut dm = devmode();
         dm.dmPelsWidth = m.w;
@@ -213,7 +214,7 @@ pub fn set_mode(info: &Info, m: Mode) -> Result<(), String> {
         if ChangeDisplaySettingsExW(dev, &dm, null, CDS_TEST, std::ptr::null()) != DISP_CHANGE_SUCCESSFUL {
             return Err(format!("La pantalla no admite {}×{} a {} Hz", m.w, m.h, m.hz));
         }
-        match ChangeDisplaySettingsExW(dev, &dm, null, CDS_UPDATEREGISTRY, std::ptr::null()) {
+        match ChangeDisplaySettingsExW(dev, &dm, null, if persist { CDS_UPDATEREGISTRY } else { 0 }, std::ptr::null()) {
             DISP_CHANGE_SUCCESSFUL => Ok(()),
             c => Err(format!("Windows no ha cambiado el modo (código {c})")),
         }
@@ -256,15 +257,6 @@ pub fn try_set_brightness(v: u8) -> Result<(), String> {
     }
 }
 
-/// Versión sin espera (la usa el panel): lanza el cambio en un hilo y registra el fallo si lo hay.
-pub fn set_brightness(v: u8) {
-    std::thread::spawn(move || {
-        if let Err(e) = try_set_brightness(v) {
-            eprintln!("{e}");
-        }
-    });
-}
-
 // ------------------------------------------------------------------ tema
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -289,18 +281,14 @@ pub fn theme() -> Theme {
     Theme { dark: get("AppsUseLightTheme") == Some(0), transparency: get("EnableTransparency") != Some(0), accent }
 }
 
-pub fn set_theme(dark: bool, transparency: bool) {
-    if let Err(e) = try_set_theme(dark, transparency) {
-        eprintln!("{e}");
-    }
-}
-
-pub fn try_set_theme(dark: bool, transparency: bool) -> Result<(), String> {
+/// Cambia solo lo que se le pasa (None = no tocar), para no pisar un tema mixto de Windows.
+pub fn set_theme(dark: Option<bool>, transparency: Option<bool>) -> Result<(), String> {
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
     let (k, _) = hkcu.create_subkey(PERSONALIZE).map_err(|e| format!("No se pudo abrir la clave del tema: {e}"))?;
-    let light = if dark { 0u32 } else { 1u32 };
+    let light = dark.map(|d| !d as u32);
     let mut err = None;
-    for (n, v) in [("AppsUseLightTheme", light), ("SystemUsesLightTheme", light), ("EnableTransparency", transparency as u32)] {
+    for (n, v) in [("AppsUseLightTheme", light), ("SystemUsesLightTheme", light), ("EnableTransparency", transparency.map(u32::from))] {
+        let Some(v) = v else { continue };
         if let Err(e) = k.set_value(n, &v) {
             err = Some(format!("No se pudo guardar {n}: {e}"));
         }
@@ -319,8 +307,29 @@ pub fn try_set_theme(dark: bool, transparency: bool) -> Result<(), String> {
 /// Niveles del filtro cálido: multiplicadores de verde y azul.
 pub const WARMTH: [(f32, f32); 4] = [(1.0, 1.0), (0.94, 0.85), (0.88, 0.72), (0.82, 0.62)];
 
+/// Marca en disco de que hay un filtro puesto: la rampa sobrevive al proceso, así que al volver
+/// a arrancar hay que saber si queda una por quitar.
+fn warmth_mark() -> std::path::PathBuf {
+    crate::settings::path().with_file_name("filtro-activo")
+}
+
+pub fn warmth_left_on() -> bool {
+    warmth_mark().exists()
+}
+
 /// Aplica la rampa de gamma del nivel `level` a toda la pantalla. false si Windows la rechaza.
 pub fn set_warmth(level: u8) -> bool {
+    if level > 0 && !warmth_left_on() {
+        let _ = std::fs::write(warmth_mark(), b"");
+    }
+    let ok = send_warmth(level);
+    if ok && level == 0 {
+        let _ = std::fs::remove_file(warmth_mark());
+    }
+    ok
+}
+
+fn send_warmth(level: u8) -> bool {
     let (g, b) = WARMTH[(level as usize).min(WARMTH.len() - 1)];
     let mut ramp = [[0u16; 256]; 3];
     for i in 0..256 {

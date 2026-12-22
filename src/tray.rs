@@ -8,7 +8,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, KillTimer, PostQuitMessage,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetMessageW, KillTimer, PostQuitMessage,
     RegisterClassW, SetTimer, TranslateMessage, MSG, WM_TIMER, WNDCLASSW,
 };
 
@@ -33,6 +33,12 @@ fn ring_icon() -> Icon {
 }
 
 fn build_tray() -> Result<TrayIcon, String> {
+    // Sin barra de tareas todavía, tray-icon falla y deja una ventana oculta que luego crearía
+    // un icono fantasma: mejor ni intentarlo.
+    let shell: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    if unsafe { FindWindowW(shell.as_ptr(), std::ptr::null()) }.is_null() {
+        return Err("la barra de tareas aún no está lista".into());
+    }
     let open = MenuItem::with_id("open", "Abrir panel", true, None);
     let quit = MenuItem::with_id("quit", "Salir", true, None);
     let menu = Menu::new();
@@ -59,6 +65,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_POWERBROADCAST if wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND => {
             crate::effects::RESUMED.store(true, Ordering::SeqCst);
+            crate::effects::RESUMES.fetch_add(1, Ordering::SeqCst);
             return 1;
         }
         _ => {}
@@ -144,9 +151,12 @@ pub fn run() {
                 "quit" => {
                     // Al salir, los ventiladores vuelven a automático si estaban en máximo o personalizado.
                     if dchu::restore_fan_auto() {
-                        let mut s = Settings::load();
-                        s.fan = Some(FanMode::Auto);
-                        s.save();
+                        let _ = Settings::update(|s| s.fan = Some(FanMode::Auto));
+                    }
+                    // El filtro cálido no se quita solo al acabar el proceso.
+                    // Las métricas flotantes se cierran solas al ver que el fondo ya no está.
+                    if crate::display::warmth_left_on() {
+                        crate::display::set_warmth(0);
                     }
                     unsafe { PostQuitMessage(0) }
                 }

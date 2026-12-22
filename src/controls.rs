@@ -18,6 +18,10 @@
 
 use libloading::Library;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type SetDchuData = unsafe extern "C" fn(i32, *const u8, i32) -> i32;
 type SetDchuDataEx = unsafe extern "C" fn(i32, *const u8, i32, *mut u8) -> i32;
@@ -60,19 +64,20 @@ impl Controls {
         }
     }
 
-    fn app(&self, a: i32, b: i32) -> u8 {
-        let mut buf = [0u8; 4096];
-        crate::dchu::locked(|| unsafe { (self.read_app)(a, b, 1, buf.as_mut_ptr()) });
-        buf[0]
+    /// None si la lectura falla (la DLL devuelve un código negativo).
+    fn app(&self, a: i32, b: i32) -> Option<u8> {
+        let mut buf = vec![0u8; 4096];
+        let r = crate::dchu::locked(|| unsafe { (self.read_app)(a, b, 1, buf.as_mut_ptr()) });
+        (r >= 0).then_some(buf[0])
     }
 
     pub fn read(&self) -> State {
-        let tri = |v: u8, on: u8, off: u8| if v == on { Some(true) } else if v == off { Some(false) } else { None };
+        let tri = |v: Option<u8>, on: u8, off: u8| if v == Some(on) { Some(true) } else if v == Some(off) { Some(false) } else { None };
         State {
             fn_lock: tri(self.app(1, 36), 1, 2),
             win_lock: tri(self.app(1, 37), 2, 1),
             swap: tri(self.app(1, 38), 1, 2),
-            camera: Some(self.app(1, 6) != 0),
+            camera: self.app(1, 6).map(|v| v != 0),
             touchpad: touchpad_enabled(),
             airplane: airplane_on(),
         }
@@ -120,6 +125,81 @@ impl Controls {
             (self.set)(109, zero.as_ptr(), 4);
         });
         true
+    }
+}
+
+/// Orden de la página Controles.
+pub enum Cmd {
+    Keys { fn_lock: bool, win_lock: bool, swap: bool },
+    Camera(bool),
+    Touchpad(bool),
+    Airplane(bool),
+}
+
+#[derive(Default)]
+pub struct Shared {
+    pub state: State,
+    /// No se pudo cargar la DLL: la página entera no funciona.
+    pub load_err: Option<String>,
+    /// Ha fallado una orden concreta; lo demás sigue funcionando.
+    pub msg: Option<String>,
+}
+
+/// Los interruptores en su propio hilo: hablar con el portátil (y sobre todo el modo avión)
+/// puede tardar segundos, y el panel no debe congelarse.
+pub struct Worker {
+    tx: std::sync::mpsc::Sender<Cmd>,
+    pub shared: Arc<Mutex<Shared>>,
+    /// La página está a la vista: solo entonces se relee el estado.
+    pub want: Arc<AtomicBool>,
+}
+
+impl Worker {
+    pub fn start(dir: std::path::PathBuf) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let want = Arc::new(AtomicBool::new(true));
+        let (sh, w) = (shared.clone(), want.clone());
+        std::thread::spawn(move || {
+            let with = |f: &dyn Fn(&mut Shared)| f(&mut sh.lock().unwrap_or_else(|e| e.into_inner()));
+            let c = match Controls::load(&dir) {
+                Ok(c) => c,
+                Err(e) => return with(&|s| s.load_err = Some(e.clone())),
+            };
+            loop {
+                if w.load(Ordering::Relaxed) {
+                    let st = c.read();
+                    with(&|s| s.state = st);
+                }
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(cmd) => {
+                        let mut msg = None;
+                        match cmd {
+                            Cmd::Keys { fn_lock, win_lock, swap } => c.set_keys(fn_lock, win_lock, swap),
+                            Cmd::Camera(on) => c.set_camera(on),
+                            Cmd::Touchpad(on) => {
+                                c.set_touchpad(on);
+                                // Windows tarda un momento en apuntar el estado nuevo.
+                                std::thread::sleep(Duration::from_millis(350));
+                            }
+                            Cmd::Airplane(on) => {
+                                if !c.set_airplane(on) {
+                                    msg = Some("El modo avión no está disponible: falta InsydeAirplanemodehid.dll".to_string());
+                                }
+                            }
+                        }
+                        with(&|s| s.msg = msg.clone());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        });
+        Worker { tx, shared, want }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        let _ = self.tx.send(cmd);
     }
 }
 

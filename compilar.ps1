@@ -24,7 +24,8 @@ $env:PATH = (Join-Path $winlibs.FullName 'mingw64\bin') + ";$env:PATH"
 
 # Que el .exe no incluya rutas con tu nombre de usuario (registro de cargo y carpeta del proyecto).
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
-$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$PSScriptRoot=src-root"
+# (CARGO_ENCODED_RUSTFLAGS separa con el carácter 0x1F, así que admite rutas con espacios.)
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$PSScriptRoot=src-root" -join [char]0x1f
 
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'La compilación ha fallado' }

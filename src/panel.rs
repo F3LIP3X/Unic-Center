@@ -7,6 +7,7 @@
 //! ajustan a la rejilla de píxeles para que se vean nítidas.
 
 use crate::dchu::{Monitor, Reading};
+use crate::controls;
 use crate::display;
 use crate::effects::{frame_color, hsv_to_rgb, rgb_to_hs, smooth_toward};
 use crate::fan::{self, Base, Bases, Curves};
@@ -101,6 +102,11 @@ fn shot_section() -> Option<usize> {
     std::env::var("UNIC_SHOT").ok()?.parse().ok()
 }
 
+/// Con UNIC_SHOT, UNIC_SHOT_FOCO=1 se comporta como si la ventana estuviera en primer plano (para medir).
+fn shot_focused() -> bool {
+    std::env::var_os("UNIC_SHOT_FOCO").is_some()
+}
+
 pub fn run() {
     let shot = shot_section().is_some();
     let mut vp = egui::ViewportBuilder::default();
@@ -167,14 +173,20 @@ struct LiveData {
 /// Lecturas en un hilo aparte (1 Hz): si la DLL tarda, la interfaz no se congela.
 struct Live {
     want: Arc<AtomicBool>,
+    /// Página Batería a la vista: el límite de carga se lee cada segundo y no cada 10.
+    want_flexi: Arc<AtomicBool>,
     data: Arc<Mutex<LiveData>>,
 }
+
+/// Cada lectura ocupa el procesador dentro del driver: lo que no se ve se lee menos.
+const FLEXI_EVERY: Duration = Duration::from_secs(10);
 
 impl Live {
     fn start() -> Self {
         let want = Arc::new(AtomicBool::new(true));
         let data = Arc::new(Mutex::new(LiveData::default()));
-        let (w, d) = (want.clone(), data.clone());
+        let want_flexi = Arc::new(AtomicBool::new(false));
+        let (w, wf, d) = (want.clone(), want_flexi.clone(), data.clone());
         std::thread::spawn(move || {
             let mon = match Monitor::load(&win::exe_dir().join("InsydeDCHU.dll")) {
                 Ok(m) => m,
@@ -187,14 +199,21 @@ impl Live {
                 }
             };
             let mut bases_ok = false;
+            let mut flexi_at: Option<Instant> = None;
             loop {
                 if w.load(Ordering::Relaxed) {
                     let r = mon.read();
                     let b = if bases_ok { None } else { Some(mon.fan_bases()) };
-                    let fl = mon.flexicharger();
+                    let due = wf.load(Ordering::Relaxed) || flexi_at.is_none_or(|t| t.elapsed() >= FLEXI_EVERY);
+                    let fl = due.then(|| mon.flexicharger());
+                    if due {
+                        flexi_at = Some(Instant::now());
+                    }
                     if let Ok(mut g) = d.lock() {
                         g.reading = r;
-                        g.flexi = fl;
+                        if let Some(fl) = fl {
+                            g.flexi = fl;
+                        }
                         g.seq += 1;
                         if let Some(b) = b {
                             bases_ok = b.is_ok();
@@ -207,7 +226,7 @@ impl Live {
                 }
             }
         });
-        Live { want, data }
+        Live { want, want_flexi, data }
     }
 }
 
@@ -575,10 +594,20 @@ struct Panel {
     /// Petición en curso (None) o su resultado.
     fps_grant: Option<Arc<Mutex<Option<Result<(), String>>>>>,
     /// Interruptores del portátil (página Controles).
-    ctl: Option<crate::controls::Controls>,
-    ctl_err: Option<String>,
-    ctl_state: crate::controls::State,
-    ctl_read: Instant,
+    ctl: Option<controls::Worker>,
+    ctl_state: controls::State,
+    /// Tras pulsar un interruptor se enseña lo pedido hasta que el portátil lo confirme.
+    ctl_hold: Option<Instant>,
+    /// Hay que releer la pantalla (se acaba de entrar en la página o de volver a la ventana).
+    disp_stale: bool,
+    /// Fallo al cambiar el brillo, que se hace en otro hilo.
+    bright_err: Arc<Mutex<Option<String>>>,
+    /// Reloj de las animaciones: solo avanza con la ventana en primer plano.
+    anim_t: f64,
+    focused: bool,
+    minimized: bool,
+    /// El ratón está sobre un efecto de la lista (su muestra se anima).
+    swatch_hover: bool,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -595,7 +624,13 @@ impl Panel {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.set_zoom_factor(ZOOM);
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let s = Settings::load();
+        let mut cfg_mtime = settings::modified();
+        let mut apply_msg = None;
+        let s = Settings::load().unwrap_or_else(|e| {
+            cfg_mtime = None; // se vuelve a intentar al cabo de un segundo
+            apply_msg = Some(e);
+            Settings::default()
+        });
         let (hue, _) = rgb_to_hs(s.color);
         let draft = s.fan_curves;
         let mut s2 = s.clone();
@@ -609,7 +644,7 @@ impl Panel {
             skip_at: None,
             closing: None,
             dirty: false,
-            cfg_mtime: settings::modified(),
+            cfg_mtime,
             cfg_check: Instant::now(),
             bg_alive: true,
             bg_check: Instant::now() + Duration::from_secs(3),
@@ -638,7 +673,7 @@ impl Panel {
             resize_press: false,
             flexi_fw: None,
             applied: s.clone(),
-            apply_msg: None,
+            apply_msg,
             disp: None,
             disp_draft: DispDraft::default(),
             theme: display::Theme::default(),
@@ -650,9 +685,14 @@ impl Panel {
             fps_pending: !crate::fps::has_permission() && crate::fps::granted_pending(),
             fps_grant: None,
             ctl: None,
-            ctl_err: None,
             ctl_state: Default::default(),
-            ctl_read: Instant::now() - Duration::from_secs(5),
+            ctl_hold: None,
+            disp_stale: false,
+            bright_err: Arc::new(Mutex::new(None)),
+            anim_t: 0.0,
+            focused: true,
+            minimized: false,
+            swatch_hover: false,
             logo: {
                 const N: usize = 192;
                 let img = egui::ColorImage::from_rgba_unmultiplied([N, N], &crate::logo::rgba(N as u32));
@@ -673,7 +713,10 @@ impl Panel {
 
     /// Guarda los cambios (el proceso de fondo los recoge y los envía al portátil).
     fn apply(&mut self) {
-        if self.s.fan == Some(FanMode::Custom) {
+        // Sin cambios en los ventiladores no se comprueba nada: un fallo leyendo el punto fijo
+        // no debe impedir aplicar lo demás.
+        let fan_changed = self.s.fan != self.applied.fan || self.draft != self.applied.fan_curves;
+        if self.s.fan == Some(FanMode::Custom) && fan_changed {
             // La curva se valida con el punto fijo real antes de mandarla.
             self.commit_curve();
             if self.fan_msg.is_some() {
@@ -682,6 +725,7 @@ impl Panel {
             }
         } else {
             self.s.fan_curves = self.draft;
+            self.fan_msg = None;
         }
         self.apply_msg = None;
         if let Err(e) = self.apply_display() {
@@ -729,32 +773,44 @@ impl Panel {
         }
     }
 
-    /// Settings recién leídos del disco (o los últimos conocidos si el archivo no existe).
-    fn fresh_settings(&self) -> Settings {
-        if settings::modified().is_some() {
-            Settings::load()
-        } else {
-            self.applied.clone()
+    /// Lee, cambia y guarda config.json. Si falla se dice en la barra y los cambios siguen pendientes.
+    fn update_file(&mut self, change: impl FnOnce(&mut Settings)) -> bool {
+        // Si alguien ha borrado el archivo, se parte de lo último conocido y no de los valores por defecto.
+        let base = settings::modified().is_none().then(|| self.applied.clone());
+        let saved = Settings::update(|cur| {
+            if let Some(b) = base {
+                *cur = b;
+            }
+            change(cur);
+        });
+        match saved {
+            Ok(cur) => {
+                self.cfg_mtime = settings::modified();
+                self.adopt_external(&cur);
+                true
+            }
+            Err(e) => {
+                self.apply_msg = Some(e);
+                self.closing = None; // que se vea el error y no se pierda nada
+                false
+            }
         }
     }
 
     /// Guarda solo lo que el usuario ha cambiado sobre el archivo actual, para no pisar
     /// lo que haya cambiado el proceso de fondo mientras tanto.
     fn save_merged(&mut self) {
-        let mut cur = self.fresh_settings();
+        let (s, applied) = (self.s.clone(), self.applied.clone());
         macro_rules! merge {
-            ($($f:ident),*) => { $(
-                if self.s.$f != self.applied.$f {
-                    cur.$f = self.s.$f.clone();
+            ($cur:ident: $($f:ident),*) => {{ $(
+                if s.$f != applied.$f {
+                    $cur.$f = s.$f.clone();
                 }
-            )* }
+            )* }}
         }
-        merge!(effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical);
         let flexi_before = self.applied.flexicharger();
-        cur.save();
-        self.cfg_mtime = settings::modified();
-        self.adopt_external(&cur);
-        if self.applied.flexicharger() != flexi_before {
+        let ok = self.update_file(|cur| merge!(cur: effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical));
+        if ok && self.applied.flexicharger() != flexi_before {
             self.bat_wait = Some(Instant::now());
         }
     }
@@ -767,9 +823,11 @@ impl Panel {
         self.cfg_check = Instant::now();
         let m = settings::modified();
         if m.is_some() && m != self.cfg_mtime {
-            self.cfg_mtime = m;
-            let new = Settings::load();
-            self.adopt_external(&new);
+            // Si no se puede leer ahora, se reintenta dentro de un segundo.
+            if let Ok(new) = Settings::load() {
+                self.cfg_mtime = m;
+                self.adopt_external(&new);
+            }
         }
     }
 
@@ -831,7 +889,8 @@ impl Panel {
                 if open {
                     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
                     let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-                    if aresp.clicked() || enter {
+                    // Intro sobre un botón enfocado con Tab pulsa ese botón: tiene prioridad.
+                    if aresp.clicked() || (enter && !dresp.clicked() && !cresp.clicked()) {
                         self.close_modal = false;
                         self.apply();
                         // Si hay un error o falta confirmar la resolución, el panel sigue abierto.
@@ -852,24 +911,38 @@ impl Panel {
         }
     }
 
+    /// Vuelve al modo de pantalla que había antes de la prueba.
+    fn revert_display(&mut self) {
+        let Some((_, prev)) = self.disp_confirm.take() else { return };
+        if let Some(info) = self.disp.clone() {
+            if let Err(e) = display::set_mode(&info, prev, true) {
+                self.apply_msg = Some(format!("No se ha podido deshacer: {e}"));
+            }
+        }
+        self.reload_display_keep_brightness();
+    }
+
+    /// Da por bueno el modo de prueba y lo guarda en Windows.
+    fn keep_display(&mut self) {
+        self.disp_confirm = None;
+        if let Some((info, m)) = self.disp.clone().and_then(|i| i.current.map(|m| (i, m))) {
+            if let Err(e) = display::set_mode(&info, m, true) {
+                self.apply_msg = Some(e);
+            }
+        }
+    }
+
     /// Tras cambiar la resolución: «Deshacer» / «Mantener», y se deshace sola a los 15 s.
     fn confirm_bar(&mut self, ui: &mut egui::Ui, screen: Rect, inner: Rect, a: f32) {
-        let Some((t0, prev)) = self.disp_confirm else { return };
+        let Some((t0, _)) = self.disp_confirm else { return };
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let y = screen.bottom() - BAR_Y;
         let (x0, x1) = (inner.left(), inner.right());
         hline(&p, x0, x1, y - BAR_LINE, LINE.gamma_multiply(a));
         let left = 15.0 - t0.elapsed().as_secs_f32();
-        let revert = |me: &mut Self| {
-            if let Some(info) = me.disp.clone() {
-                let _ = display::set_mode(&info, prev);
-            }
-            me.disp_confirm = None;
-            me.load_display_keep_brightness();
-        };
         if left <= 0.0 {
-            revert(self);
+            self.revert_display();
             return;
         }
         p.circle_filled(pos2(x0 + 3.0, y), 3.0, WHITE.gamma_multiply(a));
@@ -885,9 +958,9 @@ impl Panel {
         p.rect_stroke(ub, cr(16.0), hair(1.0, lerp_color(LINE, SEC, uh).gamma_multiply(a)), StrokeKind::Inside);
         p.text(ub.center(), Align2::CENTER_CENTER, "Deshacer", prop(MED), lerp_color(SEC, WHITE, uh).gamma_multiply(a));
         if kr.clicked() {
-            self.disp_confirm = None;
+            self.keep_display();
         } else if ur.clicked() {
-            revert(self);
+            self.revert_display();
         }
         ctx.request_repaint_after(Duration::from_millis(200));
     }
@@ -953,8 +1026,8 @@ impl Panel {
             self.discard();
         }
 
-        // Ctrl+Enter aplica, igual que el botón.
-        if pending && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
+        // Ctrl+Enter aplica, igual que el botón (no con una ventanita abierta encima).
+        if pending && !self.ovl_modal && !self.close_modal && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter)) {
             self.apply();
         }
     }
@@ -997,7 +1070,7 @@ impl Panel {
     }
 
     /// Color que tendría ahora mismo el teclado: la misma función que el proceso de fondo.
-    fn light_of(&self, effect: Effect, t: f32) -> Color32 {
+    fn light_of(&self, effect: Effect, t: f64) -> Color32 {
         rgb(frame_color(effect, self.s.color, self.s.speed, t, self.temp_smooth))
     }
 
@@ -1165,6 +1238,7 @@ impl Panel {
             }
             if resp.clicked() && !selected {
                 self.section = s;
+                self.disp_stale = true;
                 self.section_t0 = Some(Instant::now());
             }
         }
@@ -1308,7 +1382,7 @@ impl Panel {
         let (a, dy) = self.reveal(1);
         let a = a * fade;
         let p = ui.painter().clone();
-        let t = self.t();
+        let t = self.anim_t;
         let light = self.light_of(self.s.effect, t);
         let k = self.brightness_k();
         let body = body.translate(vec2(0.0, dy));
@@ -1378,7 +1452,8 @@ impl Panel {
         let cols = if w >= 6.0 * 62.0 + 5.0 * 8.0 { 6 } else { 3 };
         let chips_h = if cols == 6 { 30.0 } else { 68.0 };
         let row_h = ((bottom - top - 24.0 - 32.0 - chips_h) / Effect::ALL.len() as f32).clamp(26.0, 40.0);
-        let t = self.t();
+        let t = self.anim_t;
+        self.swatch_hover = false;
         let k = self.brightness_k().max(0.25);
         let mut sel_y = 0.0;
         for (i, e) in Effect::ALL.iter().copied().enumerate() {
@@ -1396,7 +1471,11 @@ impl Panel {
             let slide = 3.0 * h * (1.0 - on);
 
             // Muestra animada del efecto.
-            let sw = self.light_of(e, t + i as f32 * 0.37);
+            // Solo se mueve la del efecto elegido o la que se señala con el ratón.
+            let hovered = active && resp.hovered();
+            self.swatch_hover |= hovered && e.animated();
+            let moving = selected || hovered;
+            let sw = self.light_of(e, if moving { t } else { 0.6 } + i as f64 * 0.37);
             let sc = pos2(x0 + 20.0 + slide, cy);
             p.circle_filled(sc, 9.0, sw.gamma_multiply(0.10 * k * ra));
             p.circle_filled(sc, 4.5, sw.gamma_multiply(k * ra));
@@ -1737,9 +1816,9 @@ impl Panel {
             let id = Id::new(("live", i));
             let has = ctx.animate_bool_with_time(id.with("has"), val.is_some(), 0.4);
             let (temp, rpm, duty) = val.map_or((0.0, 0.0, 0.0), |(t, r, d)| (t as f32, r as f32, d as f32 / 255.0));
-            let tv = ctx.animate_value_with_time(id.with("t"), temp, 0.6);
-            let rv = ctx.animate_value_with_time(id.with("r"), rpm, 0.6);
-            let dv = ctx.animate_value_with_time(id.with("d"), duty, 0.6);
+            // Sin transición: llega una lectura por segundo y animar cada una redibujaba el panel
+            // sin parar (un 15 % de un núcleo).
+            let (tv, rv, dv) = (temp, rpm, duty);
             let color = lerp_color(SEC, temp_color(tv), has);
 
             // Arco del ventilador (%).
@@ -1892,7 +1971,7 @@ impl Panel {
         // Temperatura en vivo: línea vertical que se mueve y punto sobre la curva.
         if let Some(r) = self.reading {
             let temp = if self.curve_gpu { r.gpu_temp } else { r.cpu_temp } as f32;
-            let tv = ctx.animate_value_with_time(Id::new(("ctemp", key)), temp, 0.8);
+            let tv = temp;
             let tx = fx(tv.clamp(GRAPH_T0, 100.0));
             let col = temp_color(tv);
             vline(&p, tx, g.top(), g.bottom(), col.gamma_multiply(a * 0.85));
@@ -2143,14 +2222,10 @@ impl Panel {
 
     // ---------------------------------------------------------------- pantalla
 
-    /// Lee la pantalla (y el brillo en un hilo, que tarda ~1 s).
+    /// Relee la pantalla sin tocar lo que el usuario está editando (y el brillo en un hilo,
+    /// que tarda ~1 s).
     fn load_display(&mut self) {
-        let info = display::read();
-        self.disp_draft.mode = info.current;
-        self.disp = Some(info);
-        self.theme = display::theme();
-        self.disp_draft.dark = self.theme.dark;
-        self.disp_draft.transparency = self.theme.transparency;
+        self.reload_display_keep_brightness();
         let slot = self.bright_now.clone();
         std::thread::spawn(move || {
             let v = display::brightness();
@@ -2172,13 +2247,20 @@ impl Panel {
     /// Aplica modo, brillo y tema por separado: si uno falla, los demás se aplican igualmente
     /// y se devuelven todos los errores juntos.
     fn apply_display(&mut self) -> Result<(), String> {
+        if self.disp.is_none() {
+            return Ok(());
+        }
+        // Partir de lo que hay ahora mismo, no de lo leído al abrir la página.
+        self.reload_display_keep_brightness();
         let Some(info) = self.disp.clone() else { return Ok(()) };
         let mut errors: Vec<String> = Vec::new();
         if let (Some(m), Some(cur)) = (self.disp_draft.mode, info.current) {
             if m != cur {
-                match display::set_mode(&info, m) {
+                // Con otra prueba sin confirmar, «deshacer» sigue llevando al modo bueno de antes.
+                let prev = self.disp_confirm.map_or(cur, |(_, p)| p);
+                match display::set_mode(&info, m, false) {
                     // Cualquier cambio de modo (también solo los hercios) se confirma o se deshace.
-                    Ok(()) => self.disp_confirm = Some((Instant::now(), cur)),
+                    Ok(()) => self.disp_confirm = (m != prev).then(|| (Instant::now(), prev)),
                     Err(e) => errors.push(e),
                 }
             }
@@ -2186,19 +2268,38 @@ impl Panel {
         if let Some(b) = self.disp_draft.bright {
             let now = self.bright_now.lock().ok().and_then(|g| *g).flatten();
             if Some(b) != now {
-                display::set_brightness(b);
                 if let Ok(mut g) = self.bright_now.lock() {
                     *g = Some(Some(b));
                 }
+                let (slot, err) = (self.bright_now.clone(), self.bright_err.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = display::try_set_brightness(b) {
+                        // Que se vea el brillo que hay de verdad, y el motivo.
+                        let real = display::brightness();
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(real);
+                        }
+                        if let Ok(mut g) = err.lock() {
+                            *g = Some(e);
+                        }
+                    }
+                });
+            }
+            self.disp_draft.bright = None;
+        }
+        let d = self.disp_draft;
+        let dark = (d.dark != self.theme.dark).then_some(d.dark);
+        let transparency = (d.transparency != self.theme.transparency).then_some(d.transparency);
+        if dark.is_some() || transparency.is_some() {
+            if let Err(e) = display::set_theme(dark, transparency) {
+                errors.push(e);
             }
         }
-        if self.disp_draft.dark != self.theme.dark || self.disp_draft.transparency != self.theme.transparency {
-            display::set_theme(self.disp_draft.dark, self.disp_draft.transparency);
-        }
-        // Volver a leer lo que ha quedado.
-        let bright = self.disp_draft.bright;
-        self.load_display_keep_brightness();
-        self.disp_draft.bright = bright;
+        // Volver a leer lo que ha quedado, también en el borrador.
+        self.reload_display_keep_brightness();
+        self.disp_draft.mode = self.disp.as_ref().and_then(|i| i.current);
+        self.disp_draft.dark = self.theme.dark;
+        self.disp_draft.transparency = self.theme.transparency;
         if errors.is_empty() {
             Ok(())
         } else {
@@ -2206,13 +2307,22 @@ impl Panel {
         }
     }
 
-    fn load_display_keep_brightness(&mut self) {
+    /// Relee modo y tema. Lo que no se ha editado toma el valor nuevo; lo editado se conserva.
+    fn reload_display_keep_brightness(&mut self) {
         let info = display::read();
-        self.disp_draft.mode = info.current;
+        let theme = display::theme();
+        let first = self.disp.is_none();
+        if first || self.disp.as_ref().is_some_and(|old| self.disp_draft.mode == old.current) {
+            self.disp_draft.mode = info.current;
+        }
+        if first || self.disp_draft.dark == self.theme.dark {
+            self.disp_draft.dark = theme.dark;
+        }
+        if first || self.disp_draft.transparency == self.theme.transparency {
+            self.disp_draft.transparency = theme.transparency;
+        }
         self.disp = Some(info);
-        self.theme = display::theme();
-        self.disp_draft.dark = self.theme.dark;
-        self.disp_draft.transparency = self.theme.transparency;
+        self.theme = theme;
     }
 
     /// Píldoras seleccionables en rejilla de `cols` columnas. Devuelve el índice pulsado.
@@ -2252,7 +2362,8 @@ impl Panel {
     }
 
     fn display_page(&mut self, ui: &mut egui::Ui, inner: Rect, fade: f32, active: bool) {
-        if self.disp.is_none() {
+        if self.disp.is_none() || (active && self.disp_stale && self.disp_confirm.is_none()) {
+            self.disp_stale = false;
             self.load_display();
         }
         let ctx = ui.ctx().clone();
@@ -2617,6 +2728,27 @@ impl eframe::App for Panel {
         }
         let main = self.intro_out();
 
+        // En segundo plano o minimizado no se anima nada y se lee lo justo: el panel suele quedarse
+        // abierto detrás de un juego y ahí solo daba calor.
+        let (focused, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.focused.unwrap_or(true) || shot_focused(), v.minimized.unwrap_or(false))
+        });
+        if focused && !self.focused {
+            self.disp_stale = true;
+        }
+        if minimized && !self.minimized {
+            win::trim_memory();
+        }
+        self.focused = focused;
+        self.minimized = minimized;
+        if focused && !minimized {
+            self.anim_t += self.last_frame.elapsed().as_secs_f64().min(0.25);
+        }
+        if let Some(e) = self.bright_err.lock().ok().and_then(|mut g| g.take()) {
+            self.apply_msg = Some(e);
+        }
+
         // Fundido de salida al cerrar.
         let close_k = match self.closing {
             Some(t0) => {
@@ -2632,12 +2764,13 @@ impl eframe::App for Panel {
 
         // Lecturas (1 Hz) con ventiladores a la vista, o en teclado para el efecto "temperatura"
         // y su muestra en la lista.
-        let want_live = main > 0.0 && matches!(self.section, Section::Fans | Section::Keyboard | Section::Metrics | Section::Power | Section::Battery);
+        let want_live = main > 0.0 && !minimized && matches!(self.section, Section::Fans | Section::Keyboard | Section::Metrics | Section::Power | Section::Battery);
         if want_live && self.live.is_none() {
             self.live = Some(Live::start());
         }
         if let Some(live) = &self.live {
             live.want.store(want_live, Ordering::Relaxed);
+            live.want_flexi.store(self.section == Section::Battery, Ordering::Relaxed);
             if let Ok(g) = live.data.lock() {
                 self.reading = g.reading;
                 self.flexi_fw = g.flexi;
@@ -2659,7 +2792,10 @@ impl eframe::App for Panel {
             }
         }
         // Métricas del sistema (1 Hz) solo con ventiladores o métricas a la vista.
-        let want_sys = main > 0.0 && matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Display);
+        if let Some(c) = &self.ctl {
+            c.want.store(self.section == Section::Controls && !minimized, Ordering::Relaxed);
+        }
+        let want_sys = main > 0.0 && !minimized && matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Display);
         if want_sys && self.sampler.is_none() {
             self.sampler = Some(Sampler::start());
         }
@@ -2746,14 +2882,19 @@ impl eframe::App for Panel {
         }
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.closing.is_none() && main >= 1.0 && esc_free {
-            self.request_close();
+            // Con una resolución a prueba, Esc es «Deshacer»: puede que ni se vea la imagen.
+            if self.disp_confirm.is_some() {
+                self.revert_display();
+            } else {
+                self.request_close();
+            }
         }
 
         // Cambios hechos desde fuera (teclas Fn, bandeja) y estado del proceso de fondo.
         self.sync_external();
         if Instant::now() >= self.bg_check {
             self.bg_check = Instant::now() + Duration::from_secs(2);
-            self.bg_alive = bg_running();
+            self.bg_alive = win::background_running();
         }
 
         // Guardar al pulsar «Aplicar» (el fondo lo recoge y lo aplica), sin pisar cambios de fuera.
@@ -2763,22 +2904,21 @@ impl eframe::App for Panel {
         }
 
         // Repintar sin parar solo mientras algo se mueve.
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if minimized {
             // Sin ventana a la vista: solo seguir mirando config.json de vez en cuando.
             ctx.request_repaint_after(Duration::from_millis(1000));
         } else if self.intro_running() || self.closing.is_some() || self.revealing() || self.dirty {
             ctx.request_repaint();
         } else if self.section == Section::Keyboard {
-            // Vista previa y muestras de la lista animadas: ~20 fps con un efecto en marcha;
-            // con luz fija solo se mueven las muestras de la lista, y basta ~10 fps.
-            // Si la ventana no tiene el foco (p. ej. detrás del juego), a la mitad.
-            let mut ms = if self.s.effect.animated() { 50 } else { 100 };
-            if !ctx.input(|i| i.viewport().focused.unwrap_or(true)) {
-                ms *= 2;
-            }
-            ctx.request_repaint_after(Duration::from_millis(ms));
-        } else if matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Controls) {
+            // ~15 fps solo si hay algo moviéndose y la ventana está en primer plano. «Temperatura»
+            // cambia despacio y con luz fija no se mueve nada.
+            let moving = self.swatch_hover || (self.s.effect.animated() && self.s.effect != Effect::Temperature);
+            ctx.request_repaint_after(Duration::from_millis(match (focused, moving) {
+                (true, true) => 66,
+                (true, false) => 500,
+                _ => 1000,
+            }));
+        } else if focused && matches!(self.section, Section::Fans | Section::Metrics | Section::Power | Section::Battery | Section::Controls) {
             ctx.request_repaint_after(Duration::from_millis(500));
         } else {
             // Nada en vivo: un repintado por segundo para detectar cambios de fuera.
@@ -2795,16 +2935,10 @@ impl eframe::App for Panel {
             ctx.request_repaint();
         }
     }
-}
 
-/// ¿Está en marcha el proceso de fondo? (su mutex de instancia única, ver `main.rs --bg`).
-fn bg_running() -> bool {
-    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name: Vec<u16> = "Local\\TecladoRGB.bg".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
-        // Cerrarlo: si no, el mutex seguiría vivo aunque su dueño se cierre.
-        !h.is_null() && windows_sys::Win32::Foundation::CloseHandle(h) != 0
+    /// Se cierre como se cierre (Esc, X, Alt+F4), una resolución sin confirmar se deshace.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.revert_display();
     }
 }
 
@@ -2884,7 +3018,7 @@ impl Panel {
         let status = format!(
             "Encendido {} · energía: {}",
             uptime(self.sys.uptime_s),
-            self.s.power.map_or("sin tocar".to_string(), |m| m.name().to_lowercase())
+            self.applied.power.map_or("sin tocar".to_string(), |m| m.name().to_lowercase())
         );
         header(&p, x0, x1, inner.top() + 16.0, "Métricas", &status, SEC, a * fade);
 
@@ -2930,7 +3064,7 @@ impl Panel {
 
         let sys = &self.sys;
         let r = self.reading;
-        let s = &self.s;
+        let s = &self.applied; // lo que tiene el portátil, no lo que está sin aplicar
         let pct = |v: Option<f32>| v.map_or("—".to_string(), |v| format!("{v:.0}"));
 
         let cpu_t = r.map(|r| r.cpu_temp as f32);
@@ -3343,7 +3477,7 @@ p.text(pos2(gr.right() + 12.0, y), Align2::LEFT_CENTER, "Con gráficas", prop(ME
 
                 if open {
                     let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-                    if aresp.clicked() || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if aresp.clicked() || (ctx.input(|i| i.key_pressed(egui::Key::Enter)) && !cresp.clicked()) {
                         self.apply_overlay();
                         self.ovl_modal = false;
                     } else if cresp.clicked() || esc || back.clicked() {
@@ -3357,14 +3491,14 @@ p.text(pos2(gr.right() + 12.0, y), Align2::LEFT_CENTER, "Con gráficas", prop(ME
 
     /// Guarda solo lo de las métricas flotantes (el resto de cambios sigue pendiente).
     fn apply_overlay(&mut self) {
-        let mut a = self.applied.clone();
-        a.overlay = self.s.overlay;
-        a.overlay_pos = self.s.overlay_pos;
-        a.overlay_items = self.s.overlay_items;
-        a.overlay_graphs = self.s.overlay_graphs;
-        a.overlay_vertical = self.s.overlay_vertical;
-        a.save();
-        self.applied = a;
+        let s = self.s.clone();
+        self.update_file(|a| {
+            a.overlay = s.overlay;
+            a.overlay_pos = s.overlay_pos;
+            a.overlay_items = s.overlay_items;
+            a.overlay_graphs = s.overlay_graphs;
+            a.overlay_vertical = s.overlay_vertical;
+        });
     }
 }
 
@@ -3398,24 +3532,22 @@ fn toggle_row(ui: &egui::Ui, id: &str, x0: f32, x1: f32, y: f32, title: &str, de
 
 impl Panel {
     fn controls_page(&mut self, ui: &mut egui::Ui, inner: Rect, fade: f32, active: bool) {
+        use controls::Cmd;
         let p = ui.painter().clone();
         let (x0, x1) = (inner.left(), inner.right());
         let (a, _) = self.reveal(0);
 
-        // Cargar la DLL la primera vez y releer el estado cada segundo (las teclas Fn también lo cambian).
-        if self.ctl.is_none() && self.ctl_err.is_none() {
-            match crate::controls::Controls::load(&win::exe_dir()) {
-                Ok(c) => self.ctl = Some(c),
-                Err(e) => self.ctl_err = Some(e),
-            }
+        // El hilo carga la DLL y relee el estado cada 2 s (las teclas Fn también lo cambian).
+        let ctl = self.ctl.get_or_insert_with(|| controls::Worker::start(win::exe_dir()));
+        let (state, load_err, msg) = {
+            let g = ctl.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (g.state, g.load_err.clone(), g.msg.clone())
+        };
+        if self.ctl_hold.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200)) {
+            self.ctl_hold = None;
+            self.ctl_state = state;
         }
-        if active && self.ctl_read.elapsed() >= Duration::from_secs(1) {
-            self.ctl_read = Instant::now();
-            if let Some(c) = &self.ctl {
-                self.ctl_state = c.read();
-            }
-        }
-        let status = if self.ctl_err.is_some() { "No disponible" } else { "Se aplican al momento" };
+        let status = if load_err.is_some() { "No disponible" } else { "Se aplican al momento" };
         header(&p, x0, x1, inner.top() + 16.0, "Controles", status, SEC, a * fade);
 
         let st = self.ctl_state;
@@ -3448,9 +3580,9 @@ impl Panel {
         if toggle_row(ui, "swap", kx, kx + cw, y, "Intercambiar Win y Fn", "Cambia de sitio esas dos teclas", st.swap, a1, active) {
             keys = Some((st.fn_lock.unwrap_or(false), st.win_lock.unwrap_or(false), !st.swap.unwrap_or(false)));
         }
-        if let (Some((f, w, s)), Some(c)) = (keys, &self.ctl) {
-            c.set_keys(f, w, s);
-            self.ctl_state = c.read();
+        let mut cmd = None;
+        if let Some((fn_lock, win_lock, swap)) = keys {
+            cmd = Some(Cmd::Keys { fn_lock, win_lock, swap });
         }
 
         let (ra, rdy) = self.reveal(2);
@@ -3458,39 +3590,43 @@ impl Panel {
         let dx = x0 + cw + gap;
         let mut y = top + 16.0 + rdy;
         if toggle_row(ui, "cam", dx, dx + cw, y, "Cámara", "Si la apagas, ninguna app puede usarla", st.camera, a2, active) {
-            if let Some(c) = &self.ctl {
-                c.set_camera(!st.camera.unwrap_or(true));
-                self.ctl_state = c.read();
-            }
+            cmd = Some(Cmd::Camera(!st.camera.unwrap_or(true)));
         }
         hline(&p, dx, dx + cw, y + step - 4.0, LINE.gamma_multiply(a2 * 0.7));
         y += step;
         if toggle_row(ui, "tp", dx, dx + cw, y, "Touchpad", "Apágalo si juegas con ratón", st.touchpad, a2, active) {
-            if let Some(c) = &self.ctl {
-                c.set_touchpad(!st.touchpad.unwrap_or(true));
-                // Windows tarda un momento en guardar el estado nuevo.
-                self.ctl_read = Instant::now() - Duration::from_millis(500);
-            }
+            cmd = Some(Cmd::Touchpad(!st.touchpad.unwrap_or(true)));
         }
         hline(&p, dx, dx + cw, y + step - 4.0, LINE.gamma_multiply(a2 * 0.7));
         y += step;
         if toggle_row(ui, "air", dx, dx + cw, y, "Modo avión", "Apaga el wifi y el bluetooth", st.airplane, a2, active) {
-            if let Some(c) = &self.ctl {
-                if !c.set_airplane(!st.airplane.unwrap_or(false)) {
-                    self.ctl_err = Some("Falta InsydeAirplanemodehid.dll".into());
+            cmd = Some(Cmd::Airplane(!st.airplane.unwrap_or(false)));
+        }
+        if let (Some(cmd), Some(c)) = (cmd, &self.ctl) {
+            match cmd {
+                Cmd::Keys { fn_lock, win_lock, swap } => {
+                    self.ctl_state.fn_lock = Some(fn_lock);
+                    self.ctl_state.win_lock = Some(win_lock);
+                    self.ctl_state.swap = Some(swap);
                 }
-                self.ctl_read = Instant::now() - Duration::from_millis(500);
+                Cmd::Camera(on) => self.ctl_state.camera = Some(on),
+                Cmd::Touchpad(on) => self.ctl_state.touchpad = Some(on),
+                Cmd::Airplane(on) => self.ctl_state.airplane = Some(on),
             }
+            self.ctl_hold = Some(Instant::now());
+            c.send(cmd);
         }
 
         // Nota al pie.
         let (ra, _) = self.reveal(3);
-        let note = match &self.ctl_err {
-            Some(e) => format!("No se pueden usar: {e}"),
-            None => "Son los mismos interruptores que «Preferencia» del GIGABYTE Control Center. Las teclas Fn siguen funcionando.".to_string(),
+        let failed = load_err.is_some() || msg.is_some();
+        let note = match (&load_err, &msg) {
+            (Some(e), _) => format!("No se pueden usar: {e}"),
+            (_, Some(m)) => m.clone(),
+            _ => "Son los mismos interruptores que «Preferencia» del GIGABYTE Control Center. Las teclas Fn siguen funcionando.".to_string(),
         };
         let ny = top + 16.0 + 3.0 * step + 18.0;
-        let nc = if self.ctl_err.is_some() { ERROR } else { SEC }.gamma_multiply(ra * fade);
+        let nc = if failed { ERROR } else { SEC }.gamma_multiply(ra * fade);
         let ng = p.layout(note, prop(SMALL + 1.0), nc, inner.width());
         p.galley(pos2(x0, ny - 7.0), ng, nc);
     }

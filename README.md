@@ -39,4 +39,4 @@ Ejecuta `compilar.ps1`. Instala Rust (toolchain GNU) y MinGW con winget si falta
 
 Para guardar tus ajustes actuales antes de formatear, copia `%APPDATA%\TecladoRGB\config.json` encima de `config\config.json`.
 
-> Las DLL de `vendor/` son de Clevo/Insyde. Deja el repositorio **privado**.
+> Las DLL de `vendor/` son propiedad de Clevo/Insyde; se incluyen solo para que la app funcione en este portátil.

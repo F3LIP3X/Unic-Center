@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Aquí apunta Windows lo que se desactiva desde el Administrador de tareas (primer byte impar).
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const RUN_NAME: &str = "TecladoRGB";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
@@ -43,7 +45,7 @@ fn mutex_exists(name: &str) -> bool {
 }
 
 pub fn ensure_background() {
-    if !mutex_exists("Local\\TecladoRGB.bg") {
+    if !background_running() {
         let _ = std::process::Command::new(exe_path())
             .arg("--bg")
             .creation_flags(DETACHED_PROCESS)
@@ -51,21 +53,30 @@ pub fn ensure_background() {
     }
 }
 
-pub fn open_overlay() {
-    if !mutex_exists("Local\\TecladoRGB.overlay") {
-        let _ = std::process::Command::new(exe_path())
+pub fn background_running() -> bool {
+    mutex_exists("Local\\TecladoRGB.bg")
+}
+
+/// Abre las métricas flotantes si no lo están. true si ha lanzado el proceso.
+pub fn open_overlay() -> bool {
+    !mutex_exists("Local\\TecladoRGB.overlay")
+        && std::process::Command::new(exe_path())
             .arg("--overlay")
             .creation_flags(DETACHED_PROCESS)
-            .spawn();
-    }
+            .spawn()
+            .is_ok()
+}
+
+/// Devuelve a Windows la memoria física que no se está usando (al minimizar el panel).
+pub fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
 pub fn open_panel() {
     // Ya abierto: traerlo al frente en vez de lanzar otro que saldría sin hacer nada.
-    if mutex_exists("Local\\TecladoRGB.panel") {
-        if focus_panel() {
-            return;
-        }
+    if mutex_exists("Local\\TecladoRGB.panel") && focus_panel() {
+        return;
     }
     // Permiso para que el panel nuevo (o el que ya existía) pueda pasar al primer plano.
     unsafe { AllowSetForegroundWindow(ASFW_ANY) };
@@ -90,6 +101,10 @@ pub fn autostart_enabled() -> bool {
     hkcu.open_subkey(RUN_KEY)
         .and_then(|k| k.get_value::<String, _>(RUN_NAME))
         .is_ok_and(|v| autostart_points_here(&v, &exe_path()))
+        && !hkcu
+            .open_subkey(APPROVED_KEY)
+            .and_then(|k| k.get_raw_value(RUN_NAME))
+            .is_ok_and(|v| v.bytes.first().is_some_and(|b| b & 1 == 1))
 }
 
 /// ¿El valor de Run (`"ruta" --bg`) apunta a este ejecutable? Sin distinguir mayúsculas ni comillas.
@@ -153,6 +168,10 @@ pub fn set_autostart(on: bool) {
         if on {
             let cmd = format!("\"{}\" --bg", exe_path().display());
             let _ = key.set_value(RUN_NAME, &cmd);
+            // Si estaba desactivado en el Administrador de tareas, el valor de Run no bastaría.
+            if let Ok(k) = hkcu.open_subkey_with_flags(APPROVED_KEY, winreg::enums::KEY_SET_VALUE) {
+                let _ = k.delete_value(RUN_NAME);
+            }
         } else {
             let _ = key.delete_value(RUN_NAME);
         }

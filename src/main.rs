@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Unic Center 1.0, firma F3LIP3X (crate teclado-rgb): control ligero de la luz del teclado de portÃ¡tiles Clevo
+//! Unic Center 1.0, firma F3LIP3X (crate teclado-rgb): control ligero de la luz del teclado de portátiles Clevo
 //! (probado en Gigabyte G5 KF, teclado de una zona).
 //!
 //! Un mismo ejecutable con dos papeles:
@@ -7,12 +7,12 @@
 //!   `teclado-rgb.exe`       abre el panel (y arranca el fondo si no estaba).
 //! Se comunican por %APPDATA%\TecladoRGB\config.json.
 //!
-//! Habla con el portÃ¡til a travÃ©s de InsydeDCHU.dll (de las apps de Clevo),
+//! Habla con el portátil a través de InsydeDCHU.dll (de las apps de Clevo),
 //! que debe estar junto al ejecutable.
 
 /// Nombre de la app (ventana, bandeja y avisos).
 pub const APP_TITLE: &str = "Unic Center";
-/// VersiÃ³n que se ve en la barra de tÃ­tulo.
+/// Versión que se ve en la barra de título.
 pub const APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
 
 mod controls;
@@ -34,8 +34,8 @@ mod win;
 
 fn main() {
     // Proceso elevado de un momento: da el permiso para contar FPS y sale.
-    if std::env::args().any(|a| a == "--grant-fps") {
-        std::process::exit(fps::grant() as i32);
+    if let Some(sid) = std::env::args().skip_while(|a| a != "--grant-fps").nth(1) {
+        std::process::exit(fps::grant(&sid) as i32);
     }
     if std::env::args().any(|a| a == "--overlay") {
         if win::single_instance("Local\\TecladoRGB.overlay") {
@@ -56,7 +56,7 @@ fn main() {
                 return;
             }
         };
-        // Si algo falla, que los ventiladores no se queden en mÃ¡ximo ni en la curva personalizada.
+        // Si algo falla, que los ventiladores no se queden en máximo ni en la curva personalizada.
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             dchu::restore_fan_auto();

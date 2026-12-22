@@ -66,6 +66,24 @@ static FAN_RESTORE: OnceLock<(SetDchuData, Option<WriteAppSettingsFn>)> = OnceLo
 /// El último modo enviado fue "máximo" o "personalizado".
 static FAN_NEEDS_RESTORE: AtomicBool = AtomicBool::new(false);
 
+/// La app se está cerrando: ya se devolvieron los ventiladores a automático y no se manda nada más.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::SeqCst)
+}
+
+/// Pide al portátil que avise de las teclas Fn (orden 70 = 0x46 con valor 0; es la misma con la
+/// que el driver de Linux para estos Clevo activa los avisos). Antes la dejaba puesta FnKey: sin
+/// ella, el driver acepta que escuchemos pero no llega ninguna tecla.
+/// Devuelve false si InsydeDCHU.dll aún no está cargada.
+pub fn enable_fn_events() -> bool {
+    const CMD_EVENTS: i32 = 70;
+    let Some(&(set, _)) = FAN_RESTORE.get() else { return false };
+    locked(|| unsafe { set(CMD_EVENTS, [0u8; 4].as_ptr(), 4) });
+    true
+}
+
 /// Manejador (como usize, para poder guardarlo en un static) del mutex con nombre que
 /// comparten los procesos de la app (fondo, panel, overlay): el EC solo admite una orden a la vez.
 static EC_MUTEX: OnceLock<usize> = OnceLock::new();
@@ -284,13 +302,16 @@ impl Dchu {
     }
 
     unsafe fn send_fan_mode(&self, mode: FanMode) {
+        if quitting() {
+            return;
+        }
+        FAN_NEEDS_RESTORE.store(mode != FanMode::Auto, Ordering::SeqCst);
         let v = mode.value();
         send_sub(self.set, SUB_FAN_MODE, v as u32);
         if let Some(w) = self.write_app {
             let b = [v, 0, 0, 0];
             w(4, 5, 1, b.as_ptr());
         }
-        FAN_NEEDS_RESTORE.store(mode != FanMode::Auto, Ordering::SeqCst);
     }
 
     /// Curva personalizada + modo 6, en el orden de la app oficial:
@@ -310,6 +331,10 @@ impl Dchu {
         fan::validate(&bases.gpu, &curves.gpu).map_err(|e| format!("Gráfica: {e}"))?;
         let table = fan::build_table(&bases, curves);
         locked(|| unsafe {
+            if quitting() {
+                return;
+            }
+            FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
             (self.set)(CMD_FAN_TABLE, table.as_ptr(), 256);
             if let (Some(r), Some(w)) = (self.read_app, self.write_app) {
                 let mut raw = vec![0u8; 4096];
@@ -329,7 +354,6 @@ impl Dchu {
                 w(4, 5, 1, b.as_ptr());
             }
         });
-        FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -353,12 +377,15 @@ impl Dchu {
         fan::validate(&bases.gpu, &curves.gpu).map_err(|e| format!("Gráfica: {e}"))?;
         let table = fan::build_table(bases, curves);
         locked(|| unsafe {
+            if quitting() {
+                return;
+            }
+            FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
             (self.set)(CMD_FAN_TABLE, table.as_ptr(), 256);
             if first {
                 send_sub(self.set, SUB_FAN_MODE, FanMode::Custom.value() as u32);
             }
         });
-        FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -407,11 +434,10 @@ impl Dchu {
 
 /// Si el último modo enviado fue "máximo" o "personalizado", vuelve a automático
 /// (orden + valor guardado). Se usa desde "Salir" de la bandeja y desde el gancho de pánico.
+/// Es lo último que hace el proceso: desde aquí no se manda ninguna otra orden de ventiladores.
 /// Devuelve true si ha enviado algo.
 pub fn restore_fan_auto() -> bool {
-    if !FAN_NEEDS_RESTORE.swap(false, Ordering::SeqCst) {
-        return false;
-    }
+    QUITTING.store(true, Ordering::SeqCst);
     let Some(&(set, write)) = FAN_RESTORE.get() else { return false };
     // Esperar un poco a que termine otra llamada en curso, sin bloquearse para siempre
     // (el hilo que tiene el cerrojo podría ser el que ha entrado en pánico).
@@ -428,6 +454,11 @@ pub fn restore_fan_auto() -> bool {
     };
     // Mismo mutex entre procesos, con espera corta; si no se consigue, se sigue igualmente.
     let named = named_acquire(300);
+    // Se mira con el cerrojo tomado: una orden que estuviera a medias ya ha dejado su marca.
+    if !FAN_NEEDS_RESTORE.swap(false, Ordering::SeqCst) {
+        named_release(named);
+        return false;
+    }
     unsafe {
         send_sub(set, SUB_FAN_MODE, FanMode::Auto.value() as u32);
         if let Some(w) = write {

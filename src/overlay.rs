@@ -24,6 +24,12 @@ const H: f32 = 30.0;
 const H_GRAPH: f32 = 50.0;
 
 pub fn run() {
+    // Si la vez anterior se cerró de golpe, la sesión de FPS pudo quedarse abierta en Windows.
+    crate::fps::cleanup();
+    // Se desactivó mientras el proceso arrancaba.
+    if Settings::load().is_ok_and(|s| !s.overlay) {
+        return;
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
@@ -48,6 +54,8 @@ struct Overlay {
     placed: u32,
     last_check: Instant,
     mtime: Option<std::time::SystemTime>,
+    /// Desde cuándo falta el proceso de fondo (se pulsó «Salir» o se está reiniciando).
+    bg_gone: Option<Instant>,
     pos: u8,
     items: u16,
     graphs: bool,
@@ -77,7 +85,12 @@ impl Overlay {
                 std::thread::sleep(Duration::from_millis(1000));
             }
         });
-        let s = Settings::load();
+        // La fecha antes que el contenido: un cambio entre medias se verá en la siguiente vuelta.
+        let mut mtime = settings::modified();
+        let s = Settings::load().unwrap_or_else(|_| {
+            mtime = None;
+            Settings { overlay: true, ..Settings::default() }
+        });
         Overlay {
             sampler: Sampler::start(),
             reading,
@@ -85,7 +98,8 @@ impl Overlay {
             sys: Sys::default(),
             placed: 0,
             last_check: Instant::now(),
-            mtime: settings::modified(),
+            mtime,
+            bg_gone: None,
             pos: s.overlay_pos,
             items: s.overlay_items,
             graphs: s.overlay_graphs,
@@ -149,10 +163,16 @@ impl eframe::App for Overlay {
         // Cerrarse cuando se desactiva en el panel.
         if self.last_check.elapsed() >= Duration::from_secs(1) {
             self.last_check = Instant::now();
+            // Sin proceso de fondo no hay icono desde el que quitarla: se cierra a los 5 s.
+            if win::background_running() {
+                self.bg_gone = None;
+            } else if self.bg_gone.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             let m = settings::modified();
-            if m != self.mtime {
+            // Si no se puede leer ahora, se conserva lo que había y se reintenta.
+            if let Some(s) = (m != self.mtime).then(Settings::load).and_then(Result::ok) {
                 self.mtime = m;
-                let s = Settings::load();
                 if !s.overlay {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }

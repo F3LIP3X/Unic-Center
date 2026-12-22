@@ -35,9 +35,36 @@ pub enum State {
     Failed(u32),
 }
 
+/// Imágenes de un proceso: cuántas y las horas (unidades de 100 ns) de la primera y la última.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Presents {
+    n: u32,
+    first: i64,
+    last: i64,
+}
+
+impl Presents {
+    fn add(&mut self, t: i64) {
+        self.n += 1;
+        self.first = self.first.min(t);
+        self.last = self.last.max(t);
+    }
+
+    /// FPS según las horas de los propios eventos: Windows los entrega a tandas, así que contar
+    /// los que llegan en cada segundo daba saltos. La última imagen abre la cuenta siguiente.
+    fn take(&mut self) -> Option<f32> {
+        if self.n < 2 || self.last <= self.first {
+            return None;
+        }
+        let fps = (self.n - 1) as f64 * 1e7 / (self.last - self.first) as f64;
+        *self = Presents { n: 1, first: self.last, last: self.last };
+        Some(fps as f32)
+    }
+}
+
 /// Presentaciones por proceso desde la última lectura.
-fn counts() -> &'static Mutex<HashMap<u32, u32>> {
-    static C: OnceLock<Mutex<HashMap<u32, u32>>> = OnceLock::new();
+fn counts() -> &'static Mutex<HashMap<u32, Presents>> {
+    static C: OnceLock<Mutex<HashMap<u32, Presents>>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -51,7 +78,8 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     if present {
         EVENTS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut c) = counts().lock() {
-            *c.entry(h.ProcessId).or_default() += 1;
+            let t = h.TimeStamp;
+            c.entry(h.ProcessId).and_modify(|p| p.add(t)).or_insert(Presents { n: 1, first: t, last: t });
         }
     }
 }
@@ -82,6 +110,11 @@ fn props() -> Vec<u64> {
     buf
 }
 
+/// Cierra la sesión que haya podido dejar abierta un proceso anterior.
+pub fn cleanup() {
+    stop_session();
+}
+
 fn stop_session() {
     let name = wide(SESSION);
     let mut p = props();
@@ -94,6 +127,9 @@ pub struct Fps {
     pub state: Arc<Mutex<State>>,
     last: Instant,
     value: Option<f32>,
+    /// Última vez que hubo un dato y de qué proceso.
+    seen: Instant,
+    pid: u32,
 }
 
 impl Fps {
@@ -122,8 +158,11 @@ impl Fps {
                     set(if r == ERROR_ACCESS_DENIED { State::NoPermission } else { State::Failed(r) });
                     return;
                 }
-                for g in [DXGI, D3D9] {
-                    EnableTraceEx2(handle, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0, 0, 0, std::ptr::null());
+                let on = [DXGI, D3D9].map(|g| EnableTraceEx2(handle, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, 4, 0, 0, 0, std::ptr::null()));
+                if on.iter().all(|r| *r != ERROR_SUCCESS) {
+                    stop_session();
+                    set(State::Failed(on[0]));
+                    return;
                 }
                 let mut log: EVENT_TRACE_LOGFILEW = std::mem::zeroed();
                 let mut lname = wide(SESSION);
@@ -137,11 +176,14 @@ impl Fps {
                     return;
                 }
                 set(State::Running);
-                ProcessTrace(&th, 1, std::ptr::null(), std::ptr::null());
+                // Solo vuelve cuando se cierra la sesión: al soltar `Fps` (nadie mira ya el estado)
+                // o porque la ha cerrado otro programa.
+                let r = ProcessTrace(&th, 1, std::ptr::null(), std::ptr::null());
                 CloseTrace(th);
+                set(State::Failed(r));
             }
         });
-        Fps { state, last: Instant::now(), value: None }
+        Fps { state, last: Instant::now(), value: None, seen: Instant::now(), pid: 0 }
     }
 
     pub fn state(&self) -> State {
@@ -150,20 +192,27 @@ impl Fps {
 
     /// FPS de la ventana en primer plano (se recalcula cada segundo). None si no presenta imágenes.
     pub fn read(&mut self) -> Option<f32> {
-        let dt = self.last.elapsed();
-        if dt >= Duration::from_millis(1000) {
+        if self.last.elapsed() >= Duration::from_millis(1000) {
             self.last = Instant::now();
             let pid = unsafe {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
                 pid
             };
-            let n = counts().lock().map(|mut c| {
-                let n = c.get(&pid).copied().unwrap_or(0);
-                c.clear();
-                n
+            let fps = counts().lock().ok().and_then(|mut c| {
+                c.retain(|p, _| *p == pid); // solo interesa la ventana en primer plano
+                c.get_mut(&pid).and_then(Presents::take)
             });
-            self.value = n.ok().filter(|n| *n > 0).map(|n| n as f32 / dt.as_secs_f32());
+            if pid != self.pid {
+                self.pid = pid;
+                self.value = None;
+            }
+            if fps.is_some() {
+                self.value = fps;
+                self.seen = Instant::now();
+            } else if self.seen.elapsed() >= Duration::from_millis(2500) {
+                self.value = None; // ya no presenta imágenes (no es solo una tanda que tarda)
+            }
         }
         self.value
     }
@@ -183,7 +232,9 @@ pub fn allow() -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide("--grant-fps"));
+    // El SID de quien lo pide: si el aviso se acepta con otra cuenta, el permiso es para esta.
+    let sid = my_sid().ok_or("No se pudo identificar tu usuario de Windows")?;
+    let (verb, file, args) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&format!("--grant-fps {sid}")));
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -207,30 +258,56 @@ pub fn allow() -> Result<(), String> {
     }
 }
 
-/// Lo que hace el proceso elevado: añade al usuario (el de este token) al grupo S-1-5-32-559.
-/// Devuelve 0 si quedó dentro (también si ya lo estaba).
-pub fn grant() -> u32 {
-    use windows_sys::Win32::NetworkManagement::NetManagement::{NetLocalGroupAddMembers, LOCALGROUP_MEMBERS_INFO_0};
+/// SID (texto) del usuario de este proceso.
+fn my_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
     unsafe {
-        let Some(group) = group_name() else { return 2 };
         let mut tok = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
-            return 3;
+            return None;
         }
         let mut buf = vec![0u64; 64];
         let mut len = 0u32;
         let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as *mut _, (buf.len() * 8) as u32, &mut len) != 0;
         windows_sys::Win32::Foundation::CloseHandle(tok);
         if !ok {
-            return 4;
+            return None;
         }
         let user = &*(buf.as_ptr() as *const TOKEN_USER);
-        let member = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: user.User.Sid };
+        let mut text: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return None;
+        }
+        let mut n = 0;
+        while *text.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text as *mut _);
+        Some(s)
+    }
+}
+
+/// Lo que hace el proceso elevado: añade ese usuario (SID) al grupo S-1-5-32-559.
+/// Devuelve 0 si quedó dentro (también si ya lo estaba).
+pub fn grant(sid: &str) -> u32 {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::NetworkManagement::NetManagement::{NetLocalGroupAddMembers, LOCALGROUP_MEMBERS_INFO_0};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    const ERROR_MEMBER_IN_ALIAS: u32 = 1378;
+    unsafe {
+        let Some(group) = group_name() else { return 2 };
+        let mut psid = std::ptr::null_mut();
+        if ConvertStringSidToSidW(wide(sid).as_ptr(), &mut psid) == 0 {
+            return 3;
+        }
+        let member = LOCALGROUP_MEMBERS_INFO_0 { lgrmi0_sid: psid };
         let g = wide(&group);
         let r = NetLocalGroupAddMembers(std::ptr::null(), g.as_ptr(), 0, &member as *const _ as *const u8, 1);
+        LocalFree(psid as *mut _);
         if r == 0 || r == ERROR_MEMBER_IN_ALIAS {
             0
         } else {
@@ -322,6 +399,24 @@ fn is_elevated() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fps_by_event_time() {
+        // 60 FPS exactos, lleguen como lleguen: una tanda de 90 imágenes y otra de 30.
+        let step = 10_000_000 / 60;
+        let mut p = Presents { n: 1, first: 0, last: 0 };
+        (1..90).for_each(|i| p.add(i * step));
+        assert!((p.take().unwrap() - 60.0).abs() < 0.1);
+        assert_eq!(p.take(), None);
+        (90..120).for_each(|i| p.add(i * step));
+        assert!((p.take().unwrap() - 60.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn own_sid() {
+        assert!(my_sid().unwrap().starts_with("S-1-"));
+    }
+
     #[test]
     #[ignore]
     fn fps_probe() {

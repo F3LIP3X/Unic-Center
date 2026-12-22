@@ -504,6 +504,8 @@ fn text_mask(osd: &Osd, s: f32, w: i32, h: i32) -> Vec<u8> {
             draw(f_sub, 0x0000_FF00, &osd.sub, mid + (1.0 * s) as i32, tx, DT_LEFT);
         }
         let mut v = vec![0u8; (w * h * 4) as usize];
+        // GDI agrupa órdenes: sin esto el texto podría no estar aún en los píxeles.
+        GdiFlush();
         std::ptr::copy_nonoverlapping(bits, v.as_mut_ptr(), v.len());
         DeleteObject(f_title);
         DeleteObject(f_sub);

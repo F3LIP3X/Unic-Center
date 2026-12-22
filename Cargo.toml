@@ -2,7 +2,7 @@
 name = "teclado-rgb"
 version = "1.0.0"
 edition = "2021"
-description = "Unic Center: teclado, ventiladores, rendimiento y baterÃƒÂ­a para portÃƒÂ¡tiles Clevo (Gigabyte G5 KF). Firma F3LIP3X"
+description = "Unic Center: teclado, ventiladores, rendimiento y batería para portátiles Clevo (Gigabyte G5 KF). Firma F3LIP3X"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
@@ -16,6 +16,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Performance",
     "Win32_System_SystemInformation",
     "Win32_Storage_FileSystem",

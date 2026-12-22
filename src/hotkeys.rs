@@ -13,20 +13,23 @@
 //!   201/202 Bloq Mayús no/sí (solo el aviso)
 
 use crate::controls::{self, Controls};
-use crate::dchu::FanMode;
+use crate::dchu::{enable_fn_events, FanMode};
+use crate::effects::RESUMES;
 use crate::settings::Settings;
 use crate::osd::{Icon, Osd};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
-use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject, INFINITE};
+use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
 const DEVICE: &str = r"\\?\ACPI#CLV0001#1#{86994c74-ad43-4812-b7e7-0c420b5c5fd7}";
 const IOCTL_WAIT: u32 = 0x0032_2404;
 const IOCTL_READ: u32 = 0x0032_2408;
+/// Cada cuánto se vuelve a pedir al portátil que avise de las teclas.
+const ENABLE_EVERY: Duration = Duration::from_secs(60);
 
 /// Apunta un fallo en fn.log solo si es distinto del anterior (se reintenta cada 5 s).
 fn note_error(what: &str) {
@@ -51,21 +54,20 @@ pub fn start() {
     let (tx, rx) = std::sync::mpsc::channel::<u32>();
     // Último brillo encendido conocido: al arrancar y cada vez que cambie el config.json
     // (el panel también toca la luz), para que la tecla de encender/apagar vuelva a ese nivel.
-    let b = Settings::load().brightness;
-    if b > 0 {
-        LAST_ON.store(b.min(4), Ordering::Relaxed);
-    }
-    std::thread::spawn(|| {
+    let note_level = || {
+        if let Ok(Settings { brightness: b @ 1.., .. }) = Settings::load() {
+            LAST_ON.store(b.min(4), Ordering::Relaxed);
+        }
+    };
+    note_level();
+    std::thread::spawn(move || {
         let mut seen = crate::settings::modified();
         loop {
             std::thread::sleep(Duration::from_secs(2));
             let now = crate::settings::modified();
             if now != seen {
                 seen = now;
-                let b = Settings::load().brightness;
-                if b > 0 {
-                    LAST_ON.store(b.min(4), Ordering::Relaxed);
-                }
+                note_level();
             }
         }
     });
@@ -151,7 +153,28 @@ fn listen(tx: &std::sync::mpsc::Sender<u32>) {
         }
         if ok != 0 {
             log(0, "teclas Fn: escuchando el driver");
-            while WaitForSingleObject(ev, INFINITE) == WAIT_OBJECT_0 {
+            let resumes = RESUMES.load(Ordering::SeqCst);
+            // Al arrancar, la DLL la carga otro hilo: hasta que esté se reintenta cada segundo.
+            let mut enabled_at: Option<std::time::Instant> = None;
+            loop {
+                // Se repite de vez en cuando por si otra orden al portátil los ha desactivado.
+                if enabled_at.is_none_or(|t| t.elapsed() >= ENABLE_EVERY) && enable_fn_events() {
+                    if enabled_at.is_none() {
+                        log(0, "teclas Fn: avisos pedidos al portátil");
+                    }
+                    enabled_at = Some(std::time::Instant::now());
+                }
+                match WaitForSingleObject(ev, 1000) {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => {
+                        // Tras una suspensión se empieza de cero: abrir, registrar y activar.
+                        if RESUMES.load(Ordering::SeqCst) != resumes {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                }
                 ResetEvent(ev);
                 let mut code = 0i64;
                 let ok = DeviceIoControl(
@@ -186,25 +209,30 @@ fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
     let osd = |icon, on, title: &str, sub: &str| Some(Osd { icon, on, title: title.into(), sub: sub.into(), level: None });
     let shown: Option<Osd> = match code {
         129 | 130 | 159 => {
-            let mut s = Settings::load();
-            if s.brightness > 0 {
-                LAST_ON.store(s.brightness, Ordering::Relaxed);
+            let saved = Settings::update(|s| {
+                if s.brightness > 0 {
+                    LAST_ON.store(s.brightness, Ordering::Relaxed);
+                }
+                s.brightness = match code {
+                    129 => s.brightness.saturating_sub(1),
+                    130 => s.brightness.saturating_add(1).min(4),
+                    _ if s.brightness > 0 => 0,
+                    _ => LAST_ON.load(Ordering::Relaxed).clamp(1, 4),
+                };
+            });
+            match saved {
+                Ok(Settings { brightness: b, .. }) => Some(Osd {
+                    icon: Icon::KbLight,
+                    on: b > 0,
+                    title: "Luz del teclado".into(),
+                    sub: if b == 0 { "Apagada".into() } else { format!("{} %", b as u32 * 25) },
+                    level: Some(b),
+                }),
+                Err(e) => {
+                    log(code, &e);
+                    osd(Icon::KbLight, false, "Luz del teclado", "No se pudo guardar")
+                }
             }
-            s.brightness = match code {
-                129 => s.brightness.saturating_sub(1),
-                130 => s.brightness.saturating_add(1).min(4),
-                _ if s.brightness > 0 => 0,
-                _ => LAST_ON.load(Ordering::Relaxed).clamp(1, 4),
-            };
-            s.save();
-            let b = s.brightness;
-            Some(Osd {
-                icon: Icon::KbLight,
-                on: b > 0,
-                title: "Luz del teclado".into(),
-                sub: if b == 0 { "Apagada".into() } else { format!("{} %", b as u32 * 25) },
-                level: Some(b),
-            })
         }
         131 => {
             crate::win::open_panel();
@@ -235,11 +263,14 @@ fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
             }
         }
         143 | 112 => {
-            let mut s = Settings::load();
             let max = code == 143;
-            s.fan = Some(if max { FanMode::Max } else { FanMode::Auto });
-            s.save();
-            osd(Icon::Fan, max, "Ventiladores", if max { "Al máximo" } else { "Automático" })
+            match Settings::update(|s| s.fan = Some(if max { FanMode::Max } else { FanMode::Auto })) {
+                Ok(_) => osd(Icon::Fan, max, "Ventiladores", if max { "Al máximo" } else { "Automático" }),
+                Err(e) => {
+                    log(code, &e);
+                    osd(Icon::Fan, false, "Ventiladores", "No se pudo guardar")
+                }
+            }
         }
         93 => {
             // Windows cambia el touchpad por su cuenta; esperamos a que lo apunte.

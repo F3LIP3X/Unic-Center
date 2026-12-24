@@ -9,7 +9,7 @@
 //! Códigos de este portátil (G5 KF, OutLog del 07/12/2026):
 //!   129/130 luz del teclado -/+   159 luz encendida/apagada   131 tecla de la luz (abre el panel)
 //!   246/247 cámara no/sí          134 modo avión              143/112 ventiladores máximo/auto
-//!   93 touchpad (lo cambia Windows con Ctrl+Win+F24; aquí solo el aviso)
+//!   252/253 touchpad no/sí (lo cambiamos nosotros)   93 touchpad con FnKey (ya cambiado; solo el aviso)
 //!   201/202 Bloq Mayús no/sí (solo el aviso)
 
 use crate::controls::{self, Controls};
@@ -204,6 +204,7 @@ static LAST_ON: AtomicU8 = AtomicU8::new(4);
 
 fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
     if is_ignored(code) {
+        log(code, "sin acción");
         return;
     }
     let osd = |icon, on, title: &str, sub: &str| Some(Osd { icon, on, title: title.into(), sub: sub.into(), level: None });
@@ -272,8 +273,13 @@ fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
                 }
             }
         }
-        93 => {
-            // Windows cambia el touchpad por su cuenta; esperamos a que lo apunte.
+        93 | 252 | 253 => {
+            // Con 252/253 el portátil solo dice el estado que toca: Windows no cambia nada por su
+            // cuenta. Se sigue el código (no se alterna) para no quedar al revés que el portátil.
+            if code != 93 {
+                controls::switch_touchpad(code == 253);
+            }
+            // Esperamos a que Windows apunte el cambio.
             std::thread::sleep(Duration::from_millis(350));
             controls::touchpad_enabled().and_then(|on| osd(Icon::Touchpad, on, "Touchpad", if on { "Activado" } else { "Desactivado" }))
         }

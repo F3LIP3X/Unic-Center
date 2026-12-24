@@ -107,9 +107,7 @@ impl Controls {
     }
 
     pub fn set_touchpad(&self, on: bool) {
-        if touchpad_enabled() != Some(on) {
-            press_touchpad_toggle();
-        }
+        switch_touchpad(on);
         let mut b = [on as u8, 0, 0, 0];
         crate::dchu::locked(|| unsafe { (self.write_app)(1, 10, 1, b.as_mut_ptr()) });
     }
@@ -215,6 +213,13 @@ pub(crate) fn airplane_on() -> Option<bool> {
         .open_subkey("SYSTEM\\CurrentControlSet\\Control\\RadioManagement\\SystemRadioState")
         .ok()?;
     k.get_value::<u32, _>("").ok().map(|v| v != 0)
+}
+
+/// Deja el touchpad encendido o apagado en Windows (sin tocar los ajustes de Clevo).
+pub(crate) fn switch_touchpad(on: bool) {
+    if touchpad_enabled() != Some(on) {
+        press_touchpad_toggle();
+    }
 }
 
 /// Ctrl+Win+F24: el atajo de Windows que enciende y apaga el touchpad de precisión.

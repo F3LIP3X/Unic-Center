@@ -4,6 +4,7 @@
 //! icono propio dibujado con campos de distancia (bordes suavizados a cualquier escala) y texto
 //! de GDI. Aparece subiendo un poco y se desvanece sola.
 
+use crate::dchu::PowerMode;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -21,6 +22,8 @@ pub enum Icon {
     Fan,
     Touchpad,
     Caps,
+    /// Modo de energía: es el único aviso cuyo icono se mueve.
+    Power(PowerMode),
 }
 
 /// Lo que se enseña: icono, si está encendido, título, subtítulo y (luz del teclado) nivel 0..=4.
@@ -48,6 +51,8 @@ const TILE_R: f32 = 22.0;
 const FADE_IN: f32 = 0.16;
 const HOLD: f32 = 1.5;
 const FADE_OUT: f32 = 0.24;
+/// Lo que dura el movimiento del icono de los modos de energía.
+const ANIM: f32 = 0.95;
 
 pub fn show(osd: Osd) {
     *PENDING.lock().unwrap() = Some(osd);
@@ -68,6 +73,16 @@ struct Shown {
     h: i32,
     start: Instant,
     rise: f32,
+    /// Aviso con icono animado: lo necesario para volver a pintar solo el icono.
+    anim: Option<Anim>,
+}
+
+struct Anim {
+    osd: Osd,
+    scale: f32,
+    text: Vec<u8>,
+    bits: *mut u8,
+    from: Instant,
 }
 
 thread_local! {
@@ -123,7 +138,10 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_SHOW => {
             let Some(osd) = PENDING.lock().unwrap().take() else { return 0 };
             let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            let (w, h, px) = render(&osd, scale);
+            let animated = matches!(osd.icon, Icon::Power(_));
+            let (w, h, text) = layout(&osd, scale);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            paint(&osd, scale, if animated { 0.0 } else { 1.0 }, &text, 0..w, &mut px);
             let was_visible = SHOWN.with(|s| s.borrow().is_some());
             SHOWN.with(|s| {
                 if let Some(old) = s.borrow_mut().take() {
@@ -131,14 +149,14 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     DeleteObject(old.bmp);
                 }
                 // Sin mapa de bits no se puede enseñar el aviso: se omite (el temporizador lo oculta).
-                let Some((dc, bmp)) = to_bitmap(w, h, &px) else { return };
+                let Some((dc, bmp, bits)) = to_bitmap(w, h, &px) else { return };
                 // Si ya se veía otro aviso, este sustituye al anterior sin volver a aparecer.
                 let start = if was_visible {
                     Instant::now() - std::time::Duration::from_secs_f32(FADE_IN)
                 } else {
                     Instant::now()
                 };
-                *s.borrow_mut() = Some(Shown { dc, bmp, w, h, start, rise: 10.0 * scale });
+                *s.borrow_mut() = Some(Shown { dc, bmp, w, h, start, rise: 10.0 * scale, anim: animated.then(|| Anim { osd, scale, text, bits, from: Instant::now() }) });
             });
             frame(hwnd);
             SetTimer(hwnd, TIMER, 15, None);
@@ -155,8 +173,18 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 /// Un fotograma de la animación: opacidad y subida según el tiempo.
 unsafe fn frame(hwnd: HWND) {
     let done = SHOWN.with(|s| {
-        let s = s.borrow();
-        let Some(sh) = s.as_ref() else { return true };
+        let mut s = s.borrow_mut();
+        let Some(sh) = s.as_mut() else { return true };
+        if let Some(an) = &sh.anim {
+            let k = (an.from.elapsed().as_secs_f32() / ANIM).min(1.0);
+            GdiFlush();
+            // `bits` son los píxeles del mapa de bits de este mismo aviso, que sigue vivo.
+            let out = std::slice::from_raw_parts_mut(an.bits, (sh.w * sh.h * 4) as usize);
+            paint(&an.osd, an.scale, k, &an.text, 0..icon_right(an.scale).min(sh.w), out);
+            if k >= 1.0 {
+                sh.anim = None;
+            }
+        }
         let t = sh.start.elapsed().as_secs_f32();
         let (alpha, k) = if t < FADE_IN {
             let e = ease(t / FADE_IN);
@@ -204,12 +232,12 @@ fn ease(x: f32) -> f32 {
     1.0 - (1.0 - x).powi(3)
 }
 
-unsafe fn to_bitmap(w: i32, h: i32, px: &[u8]) -> Option<(HDC, HBITMAP)> {
+unsafe fn to_bitmap(w: i32, h: i32, px: &[u8]) -> Option<(HDC, HBITMAP, *mut u8)> {
     let (dc, bmp, bits) = dib(w, h)?;
     // Nunca copiar más de lo que cabe en el mapa de bits.
     let n = px.len().min(w.max(0) as usize * h.max(0) as usize * 4);
     std::ptr::copy_nonoverlapping(px.as_ptr(), bits, n);
-    Some((dc, bmp))
+    Some((dc, bmp, bits))
 }
 
 /// DC con un mapa de bits de 32 bits de arriba abajo; devuelve también el puntero a los píxeles.
@@ -307,8 +335,14 @@ fn poly(p: P, v: &[P]) -> f32 {
     s * d.sqrt()
 }
 
-/// Piezas del icono: (sumar o recortar, forma).
-fn icon_shapes(icon: Icon, on: bool) -> Vec<(bool, Sh)> {
+/// Rebote suave: se pasa un poco y vuelve.
+fn back(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0) - 1.0;
+    1.0 + 2.2 * x * x * x + 1.2 * x * x
+}
+
+/// Piezas del icono: (sumar o recortar, forma). `t` es el avance de la animación (1 = quieto).
+fn icon_shapes(icon: Icon, on: bool, t: f32) -> Vec<(bool, Sh)> {
     const PLANE: &[P] = &[
         P(12.0, 1.8), P(13.3, 3.4), P(13.3, 9.0), P(21.5, 13.6), P(21.5, 15.4), P(13.3, 13.1), P(13.3, 18.0),
         P(15.8, 20.0), P(15.8, 21.6), P(12.0, 20.6), P(8.2, 21.6), P(8.2, 20.0), P(10.7, 18.0), P(10.7, 13.1),
@@ -316,6 +350,8 @@ fn icon_shapes(icon: Icon, on: bool) -> Vec<(bool, Sh)> {
     ];
     const LENS: &[P] = &[P(16.0, 10.4), P(21.4, 7.6), P(21.4, 16.4), P(16.0, 13.6)];
     const ARROW: &[P] = &[P(12.0, 3.2), P(20.2, 11.6), P(15.6, 11.6), P(15.6, 16.0), P(8.4, 16.0), P(8.4, 11.6), P(3.8, 11.6)];
+    const PLAY: &[P] = &[P(9.8, 7.4), P(16.2, 11.2), P(9.8, 15.0)];
+    const GAP: &[P] = &[P(12.0, 13.4), P(23.0, 24.4), P(1.0, 24.4)];
     const W: f32 = 1.9;
     let mut v: Vec<(bool, Sh)> = Vec::new();
     match icon {
@@ -359,6 +395,34 @@ fn icon_shapes(icon: Icon, on: bool) -> Vec<(bool, Sh)> {
             v.push((true, if on { Sh::Fill(ARROW) } else { Sh::Line(ARROW, true, 1.7) }));
             v.push((true, Sh::Seg(P(8.4, 19.8), P(15.6, 19.8), W)));
         }
+        // Cuentarrevoluciones: la aguja sube de golpe hasta arriba.
+        Icon::Power(PowerMode::Performance) => {
+            v.push((true, Sh::RRect(P(2.2, 3.4), P(21.8, 23.0), 9.8, W)));
+            v.push((false, Sh::Fill(GAP)));
+            let a = (-215.0 + 185.0 * back((t - 0.15) / 0.75)).to_radians();
+            v.push((true, Sh::Seg(P(12.0, 13.2), P(12.0 + 6.6 * a.cos(), 13.2 + 6.6 * a.sin()), 2.1)));
+            v.push((true, Sh::Disc(P(12.0, 13.2), 2.1)));
+        }
+        // Pantalla con el botón de reproducir y una barra que avanza.
+        Icon::Power(PowerMode::Entertainment) => {
+            v.push((true, Sh::RRect(P(2.4, 3.6), P(21.6, 18.8), 2.8, W)));
+            v.push((true, Sh::Fill(PLAY)));
+            let x = 6.0 + 12.0 * ease((t - 0.2) / 0.7);
+            v.push((true, Sh::Seg(P(5.9, 21.8), P(x, 21.8), 1.7)));
+        }
+        // Pila que se va llenando.
+        Icon::Power(PowerMode::PowerSaving) => {
+            v.push((true, Sh::RRect(P(1.8, 7.0), P(19.6, 17.0), 2.8, 1.8)));
+            v.push((true, Sh::Seg(P(22.0, 10.6), P(22.0, 13.4), 1.8)));
+            let x = 5.6 + 10.2 * ease((t - 0.2) / 0.75);
+            v.push((true, Sh::RRect(P(4.4, 9.6), P(x + 1.2, 14.4), 0.9, 0.0)));
+        }
+        // Luna que se va descubriendo.
+        Icon::Power(PowerMode::Quiet) => {
+            let k = ease((t - 0.1) / 0.8);
+            v.push((true, Sh::Disc(P(11.4, 12.4), 9.0)));
+            v.push((false, Sh::Disc(P(11.4 + 4.6 * k, 12.4 - 3.8 * k), 7.6)));
+        }
     }
     // Apagado: raya cruzada con un hueco a cada lado.
     let slashed = !on && matches!(icon, Icon::Camera | Icon::Airplane | Icon::KbLight | Icon::Touchpad);
@@ -381,8 +445,20 @@ fn over(px: &mut [f32; 4], rgb: [f32; 3], a: f32) {
     px[3] = a + px[3] * (1.0 - a);
 }
 
-/// Dibuja el aviso entero; devuelve ancho, alto y píxeles BGRA premultiplicados.
-pub fn render(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
+/// Ancho, alto y texto ya dibujado (no cambia durante la animación).
+fn layout(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
+    let w = ((CW + 2.0 * MARGIN) * s).ceil() as i32;
+    let h = ((CH + 2.0 * MARGIN) * s).ceil() as i32;
+    (w, h, text_mask(osd, s, w, h))
+}
+
+/// Hasta qué columna llega el icono con su onda: es lo único que se repinta al animar.
+fn icon_right(s: f32) -> i32 {
+    ((MARGIN + 16.0 + 2.0 * TILE_R + 14.0) * s).ceil() as i32
+}
+
+/// Dibuja las columnas `cols` del aviso en `out` (BGRA premultiplicado, aviso entero).
+fn paint(osd: &Osd, s: f32, t: f32, text: &[u8], cols: std::ops::Range<i32>, out: &mut [u8]) {
     let w = ((CW + 2.0 * MARGIN) * s).ceil() as i32;
     let h = ((CH + 2.0 * MARGIN) * s).ceil() as i32;
     let (x0, y0) = (MARGIN * s, MARGIN * s);
@@ -396,16 +472,19 @@ pub fn render(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
     };
     let tile_c = P(x0 + (16.0 + TILE_R) * s, (y0 + y1) / 2.0);
     let tile_r = TILE_R * s;
-    let icon_k = 24.0 * s / 24.0; // píxeles por unidad de la rejilla (icono de 24 px lógicos)
+    // Los modos de energía entran creciendo, y una onda sale del círculo.
+    let wave = matches!(osd.icon, Icon::Power(_)) && t < 1.0;
+    let zoom = if wave { 0.55 + 0.45 * back(t / 0.45) } else { 1.0 };
+    let wave_r = tile_r + 11.0 * s * ease(t);
+    let wave_a = 0.55 * (1.0 - t).max(0.0);
+    let icon_k = s * zoom; // píxeles por unidad de la rejilla (icono de 24 px lógicos)
     let icon_o = P(tile_c.0 - 12.0 * icon_k, tile_c.1 - 12.0 * icon_k);
-    let shapes = icon_shapes(osd.icon, osd.on);
-    let text = text_mask(osd, s, w, h);
+    let shapes = icon_shapes(osd.icon, osd.on, t);
     let tx = x0 + (16.0 + 2.0 * TILE_R + 16.0) * s;
 
     let white = [1.0, 1.0, 1.0];
-    let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
-        for x in 0..w {
+        for x in cols.clone() {
             let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
             let mut c = [0.0f32; 4];
             // Sombra suave, algo desplazada hacia abajo.
@@ -426,6 +505,10 @@ pub fn render(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
             // Círculo del icono: blanco si está encendido, gris oscuro si no.
             let dt = len(px - tile_c.0, py - tile_c.1) - tile_r;
             let tc = cov(dt);
+            if wave {
+                let ring = (len(px - tile_c.0, py - tile_c.1) - wave_r).abs() - 0.8 * s;
+                over(&mut c, white, wave_a * cov(ring) * inside);
+            }
             if tc > 0.0 {
                 if osd.on {
                     over(&mut c, white, tc);
@@ -470,7 +553,6 @@ pub fn render(osd: &Osd, s: f32) -> (i32, i32, Vec<u8>) {
             out[i + 3] = (c[3] * 255.0).round() as u8;
         }
     }
-    (w, h, out)
 }
 
 /// Texto con GDI en un mapa aparte: título en rojo y subtítulo en verde (suavizado en gris).
@@ -519,6 +601,20 @@ fn text_mask(osd: &Osd, s: f32, w: i32, h: i32) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Repintar solo el icono tiene que dejar lo mismo que pintar el aviso entero.
+    #[test]
+    fn repintar_el_icono_no_deja_restos() {
+        let o = Osd { icon: Icon::Power(PowerMode::Performance), on: true, title: "Rendimiento".into(), sub: String::new(), level: None };
+        for s in [1.0, 1.25, 2.0] {
+            let (w, h, text) = layout(&o, s);
+            let (mut a, mut b) = (vec![0u8; (w * h * 4) as usize], vec![0u8; (w * h * 4) as usize]);
+            paint(&o, s, 0.3, &text, 0..w, &mut a);
+            paint(&o, s, 1.0, &text, 0..icon_right(s), &mut a);
+            paint(&o, s, 1.0, &text, 0..w, &mut b);
+            assert!(a == b, "escala {s}");
+        }
+    }
+
     /// Guarda cada aviso en BGRA crudo (ancho, alto en el nombre) para verlo.
     #[test]
     #[ignore]
@@ -540,8 +636,21 @@ mod tests {
         ];
         for (i, (icon, on, t, sub, level)) in cases.into_iter().enumerate() {
             let o = Osd { icon, on, title: t.into(), sub: sub.into(), level };
-            let (w, h, px) = render(&o, 1.25);
+            let (w, h, text) = layout(&o, 1.25);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            paint(&o, 1.25, 1.0, &text, 0..w, &mut px);
             std::fs::write(format!("{dir}/osd{i:02}_{w}x{h}.bgra"), px).unwrap();
+        }
+        // Modos de energía: cuatro momentos de la animación.
+        for (i, m) in PowerMode::ALL.into_iter().enumerate() {
+            let o = Osd { icon: Icon::Power(m), on: true, title: m.name().into(), sub: "Jugando a Fortnite".into(), level: None };
+            let (w, h, text) = layout(&o, 1.25);
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            paint(&o, 1.25, 0.0, &text, 0..w, &mut px);
+            for (j, t) in [0.15, 0.4, 0.65, 1.0].into_iter().enumerate() {
+                paint(&o, 1.25, t, &text, 0..icon_right(1.25), &mut px);
+                std::fs::write(format!("{dir}/pwr{i}{j}_{w}x{h}.bgra"), &px).unwrap();
+            }
         }
     }
 }

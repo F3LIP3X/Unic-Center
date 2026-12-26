@@ -160,6 +160,16 @@ impl AutoPower {
             (crate::game::auto_mode(game.is_some(), battery), game)
         });
         if now != self.now || !self.started {
+            // Aviso al cambiar de modo, pero no al iniciar sesión.
+            let mode = |n: &Option<(PowerMode, Option<String>)>| n.as_ref().map(|(m, _)| *m);
+            if let Some((m, g)) = now.as_ref().filter(|_| self.started && mode(&now) != mode(&self.now)) {
+                let sub = match g {
+                    Some(g) => format!("Jugando a {g}"),
+                    None if *m == PowerMode::PowerSaving => "Automático · con batería".into(),
+                    None => "Automático · uso diario".into(),
+                };
+                crate::osd::show(crate::osd::Osd { icon: crate::osd::Icon::Power(*m), on: true, title: m.name().into(), sub, level: None });
+            }
             self.started = true;
             settings::write_power_status(now.as_ref().map(|(m, g)| (*m, g.as_deref())));
             if let Some((m, g)) = &now {

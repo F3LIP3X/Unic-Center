@@ -19,7 +19,7 @@ Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las
 |---|---|
 | **Teclado** | 8 efectos de luz, color, velocidad, brillo y apagado por inactividad |
 | **Ventiladores** | Automático, máximo o tu propia curva para procesador y gráfica |
-| **Rendimiento** | 4 modos de energía, con lo que cambia en cada uno |
+| **Rendimiento** | 4 modos de energía, con lo que cambia en cada uno, y modo automático: rendimiento al abrir un juego y uso diario al cerrarlo, con aviso animado |
 | **Batería** | Límite de carga para que dure más años |
 | **Pantalla** | Frecuencia, resolución, brillo, filtro cálido y tema de Windows |
 | **Controles** | Bloqueo de Win y de Fn, cámara, touchpad y modo avión |

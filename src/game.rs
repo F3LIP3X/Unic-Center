@@ -231,6 +231,23 @@ mod tests {
         assert_eq!(classify("", false, false), None);
     }
 
+    /// Las consultas a Windows, en este equipo (necesita el Explorador abierto).
+    #[test]
+    #[ignore]
+    fn equipo_real() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetShellWindow;
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(GetShellWindow(), &mut pid) };
+        assert!(exe_of(pid).unwrap().to_ascii_lowercase().ends_with("explorer.exe"));
+        assert!(has_window(pid));
+        assert!(!has_window(u32::MAX - 1) && exe_of(u32::MAX - 1).is_none());
+        assert!(!listed_by_windows(r"C:\no\existe.exe"));
+        let t = Instant::now();
+        let listed = listed_by_windows(r"C:\Program Files\Epic Games\Fortnite\FortniteGame\Binaries\Win64\FortniteClient-Win64-Shipping.exe");
+        println!("fortnite en la lista: {listed}, {:?}; batería: {}; completa: {}", t.elapsed(), on_battery(), d3d_fullscreen());
+        println!("en primer plano: {:?} -> {:?}", exe_of(foreground_pid()), Watch::default().poll());
+    }
+
     #[test]
     fn modo_segun_juego_y_bateria() {
         assert_eq!(auto_mode(true, false), PowerMode::Performance);

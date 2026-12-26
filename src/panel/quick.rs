@@ -64,6 +64,8 @@ struct Quick {
     ctl_state: controls::State,
     ctl_hold: Option<Instant>,
     fan_status: Option<String>,
+    /// Modo que tiene puesto el rendimiento automático.
+    power_now: Option<PowerMode>,
     err: Option<String>,
     logo: egui::TextureHandle,
 }
@@ -143,6 +145,7 @@ impl Quick {
             ctl_state: Default::default(),
             ctl_hold: None,
             fan_status: settings::read_fan_status(),
+            power_now: settings::read_power_status().map(|n| n.0),
             err,
             logo: cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR),
         }
@@ -255,6 +258,7 @@ impl Quick {
         }
         self.last_check = Instant::now();
         self.fan_status = settings::read_fan_status();
+        self.power_now = settings::read_power_status().map(|n| n.0);
         let m = settings::modified();
         if m != self.cfg_mtime {
             if let Ok(s) = Settings::load() {
@@ -353,9 +357,26 @@ impl Quick {
         // Rendimiento.
         label(&p, x0, x1, 148.0, "Rendimiento", None, a);
         let n = PowerMode::ALL.map(|m| m.name().to_string());
-        let sel = self.s.power.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
-        if let Some(i) = Panel::chips(ui, "q_pwr", x0, 162.0, w, 2, &n, sel, a, true) {
-            self.set(|s| s.power = Some(PowerMode::ALL[i]));
+        let auto = self.s.power_auto;
+        if switch(ui, "pwr_auto", x1 - 116.0, x1, 147.0, "Automático", Some(auto), a) {
+            self.set(|s| s.power_auto = !auto);
+        }
+        let now = if auto { self.power_now } else { self.s.power };
+        let sel = now.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
+        let mut picked = Panel::chips(ui, "q_pwr", x0, 162.0, w, 2, &n, sel, a, true);
+        // En automático también se puede pulsar el modo que está puesto, para dejarlo fijo.
+        if let Some(i) = sel.filter(|_| auto) {
+            let cw = (w - 8.0) / 2.0;
+            let r = Rect::from_min_size(pos2(x0 + (i % 2) as f32 * (cw + 8.0), 162.0 + (i / 2) as f32 * 38.0), vec2(cw, 30.0));
+            if clickable(ui, r, Id::new("q_pwr_fix"), true).clicked() {
+                picked = Some(i);
+            }
+        }
+        if let Some(i) = picked {
+            self.set(|s| {
+                s.power = Some(PowerMode::ALL[i]);
+                s.power_auto = false;
+            });
         }
 
         // Ventiladores. La curva personalizada la valida el proceso de fondo; si falla, lo dice aquí.

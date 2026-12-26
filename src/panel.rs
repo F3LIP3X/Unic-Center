@@ -2090,8 +2090,9 @@ impl Panel {
         let avail = inner.bottom() - top;
         let tight = avail < 362.0;
         let extra = (avail - 370.0).max(0.0);
-        let row_h = if tight { 44.0 } else { 52.0 + (extra * 0.2).min(26.0) };
-        let pitch = if tight { 34.0 } else { 38.0 + (extra * 0.06).min(10.0) };
+        let small = avail < 335.0; // ventana al mínimo: que las tarjetas no pisen el pie
+        let row_h = if small { 40.0 } else if tight { 44.0 } else { 52.0 + (extra * 0.2).min(26.0) };
+        let pitch = if small { 31.0 } else if tight { 34.0 } else { 38.0 + (extra * 0.06).min(10.0) };
         let selected = shown_mode.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
         let mut hovered = None;
         for (i, m) in PowerMode::ALL.iter().copied().enumerate() {

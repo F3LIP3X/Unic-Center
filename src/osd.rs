@@ -615,6 +615,8 @@ mod tests {
         }
     }
 
+    const PREVIEW_SUB: [&str; 4] = ["Modo elegido a mano", "Automático · con batería", "Jugando a Fortnite", "Automático · uso diario"];
+
     /// Guarda cada aviso en BGRA crudo (ancho, alto en el nombre) para verlo.
     #[test]
     #[ignore]
@@ -641,15 +643,15 @@ mod tests {
             paint(&o, 1.25, 1.0, &text, 0..w, &mut px);
             std::fs::write(format!("{dir}/osd{i:02}_{w}x{h}.bgra"), px).unwrap();
         }
-        // Modos de energía: cuatro momentos de la animación.
+        // Modos de energía: los fotogramas de la animación (sirven para la imagen del README).
         for (i, m) in PowerMode::ALL.into_iter().enumerate() {
-            let o = Osd { icon: Icon::Power(m), on: true, title: m.name().into(), sub: "Jugando a Fortnite".into(), level: None };
+            let o = Osd { icon: Icon::Power(m), on: true, title: m.name().into(), sub: PREVIEW_SUB[i].into(), level: None };
             let (w, h, text) = layout(&o, 1.25);
             let mut px = vec![0u8; (w * h * 4) as usize];
             paint(&o, 1.25, 0.0, &text, 0..w, &mut px);
-            for (j, t) in [0.15, 0.4, 0.65, 1.0].into_iter().enumerate() {
-                paint(&o, 1.25, t, &text, 0..icon_right(1.25), &mut px);
-                std::fs::write(format!("{dir}/pwr{i}{j}_{w}x{h}.bgra"), &px).unwrap();
+            for j in 0..=20 {
+                paint(&o, 1.25, j as f32 / 20.0, &text, 0..icon_right(1.25), &mut px);
+                std::fs::write(format!("{dir}/pwr{i}_{j:02}_{w}x{h}.bgra"), &px).unwrap();
             }
         }
     }

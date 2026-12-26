@@ -20,6 +20,7 @@ Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las
 | **Teclado** | 8 efectos de luz, color, velocidad, brillo y apagado por inactividad |
 | **Ventiladores** | Automático, máximo o tu propia curva para procesador y gráfica |
 | **Rendimiento** | 4 modos de energía, con lo que cambia en cada uno, y modo automático: rendimiento al abrir un juego y uso diario al cerrarlo, con aviso animado |
+| **Menú rápido** | Lo que más se usa, con clic derecho en el icono de la bandeja |
 | **Batería** | Límite de carga para que dure más años |
 | **Pantalla** | Frecuencia, resolución, brillo, luz nocturna y tema de Windows |
 | **Controles** | Bloqueo de Win y de Fn, cámara, touchpad y modo avión |
@@ -27,9 +28,11 @@ Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las
 
 ## Instalar
 
-1. Descarga **`Unic-Center-Setup-1.0.0.exe`** desde [Releases](https://github.com/F3LIP3X/Unic-Center/releases/latest).
+1. Descarga **`Unic-Center-Setup-1.1.0.exe`** desde [Releases](https://github.com/F3LIP3X/Unic-Center/releases/latest).
 2. Ábrelo y sigue los pasos. No necesita permisos de administrador.
-3. Unic Center queda en la bandeja, junto al reloj.
+3. Unic Center queda en la bandeja, junto al reloj. Clic izquierdo abre el panel; clic derecho, el menú rápido.
+
+¿Ya tenías una versión anterior? Elige antes *Salir* en su icono de la bandeja. Tus ajustes se conservan.
 
 > [!NOTE]
 > El instalador no está firmado, así que Windows puede mostrar «Windows protegió su PC». Para continuar, pulsa **Más información > Ejecutar de todas formas**.
@@ -40,6 +43,12 @@ Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las
 **Hace falta el driver de Clevo** (dispositivo «Acpi Bridge» y servicio `CCDCHUService`). Suele llegar por Windows Update; si falta, el instalador avisa. Búscalo en *Windows Update > Opciones avanzadas > Actualizaciones opcionales > Controladores* o en la web de soporte de Gigabyte.
 
 ## Míralo por dentro
+
+### Menú rápido
+
+Clic derecho en el icono de la bandeja: temperaturas, modo de rendimiento, ventiladores y luz del teclado sin abrir el panel. Todo se aplica al momento.
+
+<img src="docs/menu-bandeja.png" width="380" alt="Menú rápido de la bandeja con temperaturas, rendimiento, ventiladores y luz del teclado">
 
 ### Teclado
 
@@ -55,17 +64,21 @@ Arrastra los puntos para dibujar la curva. A partir de 85 °C siempre van al 99 
 
 ### Rendimiento y batería
 
+Con **Automático** activado, pone *Rendimiento* al abrir un juego y vuelve al modo de uso diario al cerrarlo (*Ahorro* si estás con batería). Un aviso animado te dice qué modo se ha puesto.
+
+<img src="docs/avisos-modo.webp" width="420" alt="Avisos animados de los modos rendimiento, entretenimiento y ahorro">
+
 | Rendimiento | Batería |
 |---|---|
 | <img src="docs/rendimiento.png" alt="Modos de energía"> | <img src="docs/bateria.png" alt="Límite de carga"> |
 
 ### Pantalla y controles
 
-Si una resolución nueva no se ve bien, se deshace sola.
+Si una resolución nueva no se ve bien, se deshace sola. La luz nocturna es la de Windows: si la cambias allí, el panel se entera.
 
 | Pantalla | Controles |
 |---|---|
-| <img src="docs/pantalla.png" alt="Frecuencia, resolución y brillo"> | <img src="docs/controles.png" alt="Interruptores de teclado y dispositivos"> |
+| <img src="docs/pantalla.png" alt="Frecuencia, resolución, brillo y luz nocturna"> | <img src="docs/controles.png" alt="Interruptores de teclado y dispositivos"> |
 
 ### Métricas
 
@@ -78,9 +91,6 @@ Para ver los **FPS**: *Métricas > Configurar*, marca *FPS*, pulsa *Dar permiso*
 ### Avisos de las teclas Fn
 
 <img src="docs/avisos-fn.png" width="640" alt="Avisos de cámara, modo avión, luz del teclado, ventiladores, touchpad y Bloq Mayús">
-
-> [!IMPORTANT]
-> **En pruebas.** En algunos arranques las pulsaciones de las teclas Fn no llegan a la app y el aviso no sale. La 1.0.0 incluye un posible arreglo, todavía sin confirmar en el portátil.
 
 ## Preguntas rápidas
 

@@ -1,6 +1,6 @@
 [package]
 name = "teclado-rgb"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Unic Center: teclado, ventiladores, rendimiento y batería para portátiles Clevo (Gigabyte G5 KF). Firma F3LIP3X"
 

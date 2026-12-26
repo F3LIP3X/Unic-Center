@@ -16,7 +16,7 @@ fn main() {
     let mut res = winresource::WindowsResource::new();
     res.set_icon(ico.to_str().unwrap());
     res.set("ProductName", "Unic Center");
-    res.set("FileDescription", "Unic Center 1.0");
+    res.set("FileDescription", &format!("Unic Center {}.{}", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR")));
     res.set("CompanyName", "F3LIP3X");
     res.set("LegalCopyright", "F3LIP3X");
     res.set("OriginalFilename", "Unic Center.exe");

@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-//! Unic Center 1.0, firma F3LIP3X (crate teclado-rgb): control ligero de la luz del teclado de portátiles Clevo
+//! Unic Center, firma F3LIP3X (crate teclado-rgb): control ligero de la luz del teclado de portátiles Clevo
 //! (probado en Gigabyte G5 KF, teclado de una zona).
 //!
 //! Un mismo ejecutable con dos papeles:

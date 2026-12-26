@@ -230,19 +230,6 @@ pub fn validate(base: &Base, c: &Curve) -> Result<(), String> {
     Ok(())
 }
 
-/// Curva de un paso de la subida progresiva a "máximo": P2 = (T1 + 1, `d2`) y P3 = (85 °C, 99 %).
-/// Por encima de T1 + 1 el ventilador va como mínimo al % de `d2`, y cumple siempre `validate`
-/// (P3 fijo en el límite de seguridad). `d2` se recorta a lo que permite la app oficial.
-pub fn ramp_curve(base: &Base, d2: f32) -> Curve {
-    let lo = base.d1 as f32 + 1.0;
-    Curve {
-        t2: base.t1.saturating_add(1),
-        d2: d2.clamp(lo, 98.0).round() as u8,
-        t3: SAFE_TEMP,
-        d3: 99,
-    }
-}
-
 /// Ajusta un punto arrastrado a lo que permiten la app oficial y el límite de seguridad.
 /// `which` = 2 o 3. Devuelve la curva corregida.
 pub fn constrain(base: &Base, mut c: Curve, which: u8, t: i32, d: i32) -> Curve {
@@ -324,15 +311,6 @@ mod tests {
     fn base() -> Base {
         // Valores del registro de este portátil.
         Base { t1: 45, d1: 28, t2_def: 60, d2_def: 50, t3_def: 80, d3_def: 66 }
-    }
-
-    #[test]
-    fn every_ramp_step_is_valid() {
-        // De 0 a 100 % (en décimas): todas las curvas de la subida cumplen las reglas.
-        for i in 0..=1000 {
-            let c = ramp_curve(&base(), i as f32 / 10.0);
-            assert!(validate(&base(), &c).is_ok(), "{c:?}");
-        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!
 //! Códigos de este portátil (G5 KF, OutLog del 07/12/2026):
 //!   129/130 luz del teclado -/+   159 luz encendida/apagada   131 tecla de la luz (abre el panel)
-//!   246/247 cámara no/sí          134 modo avión              143/112 ventiladores máximo/auto
+//!   246/247 cámara no/sí          134 modo avión              143/107 Fn+1, ventiladores máximo/auto (112 en otros)
 //!   252/253 touchpad no/sí (lo cambiamos nosotros)   93 touchpad con FnKey (ya cambiado; solo el aviso)
 //!   201/202 Bloq Mayús no/sí (solo el aviso)
 
@@ -263,7 +263,7 @@ fn handle(code: u32, ctl: Option<&Controls>, ctl_err: &str) {
                 }
             }
         }
-        143 | 112 => {
+        143 | 107 | 112 => {
             let max = code == 143;
             match Settings::update(|s| s.fan = Some(if max { FanMode::Max } else { FanMode::Auto })) {
                 Ok(_) => osd(Icon::Fan, max, "Ventiladores", if max { "Al máximo" } else { "Automático" }),

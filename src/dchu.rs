@@ -39,6 +39,8 @@ const SUB_POWER_MODE: u8 = 25;
 
 /// Paquete con la curva personalizada ("SetWMI Package CMD=14" en el registro).
 const CMD_FAN_TABLE: i32 = 14;
+const CMD_FAN_DUTY: i32 = 0x68;
+const CMD_FAN_DUTY_OFF: i32 = 0x69;
 
 /// Paquetes de lectura/escritura por SetDCHU_DataEx ("WMI_Package_RW cmd=4" en el registro).
 const CMD_PACKAGE_RW: i32 = 4;
@@ -65,6 +67,16 @@ static EC_LOCK: Mutex<()> = Mutex::new(());
 static FAN_RESTORE: OnceLock<(SetDchuData, Option<WriteAppSettingsFn>)> = OnceLock::new();
 /// El último modo enviado fue "máximo" o "personalizado".
 static FAN_NEEDS_RESTORE: AtomicBool = AtomicBool::new(false);
+/// Puede haber una velocidad fija puesta con CMD_FAN_DUTY. Empieza en true por si una ejecución
+/// anterior se cerró a la fuerza a mitad de la subida.
+static FAN_DIRECT: AtomicBool = AtomicBool::new(true);
+
+/// Quita la velocidad fija (CLEVO_CMD_SET_FANSPEED_AUTO del driver de Linux). Con el cerrojo tomado.
+unsafe fn release_direct(set: SetDchuData) {
+    if FAN_DIRECT.swap(false, Ordering::SeqCst) {
+        set(CMD_FAN_DUTY_OFF, [0x0F, 0, 0, 0].as_ptr(), 4);
+    }
+}
 
 /// La app se está cerrando: ya se devolvieron los ventiladores a automático y no se manda nada más.
 static QUITTING: AtomicBool = AtomicBool::new(false);
@@ -306,6 +318,10 @@ impl Dchu {
             return;
         }
         FAN_NEEDS_RESTORE.store(mode != FanMode::Auto, Ordering::SeqCst);
+        // En "máximo" no se quita antes: los ventiladores bajarían un momento.
+        if mode != FanMode::Max {
+            release_direct(self.set);
+        }
         let v = mode.value();
         send_sub(self.set, SUB_FAN_MODE, v as u32);
         if let Some(w) = self.write_app {
@@ -335,6 +351,7 @@ impl Dchu {
                 return;
             }
             FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
+            release_direct(self.set);
             (self.set)(CMD_FAN_TABLE, table.as_ptr(), 256);
             if let (Some(r), Some(w)) = (self.read_app, self.write_app) {
                 let mut raw = vec![0u8; 4096];
@@ -362,31 +379,20 @@ impl Dchu {
         parse_monitor(&self.read_buffer(BUF_MONITOR)?)
     }
 
-    /// Punto fijo y valores de fábrica de cada ventilador (búfer 13, solo lectura).
-    pub fn fan_bases(&self) -> Result<Bases, String> {
-        let buf = self.read_buffer(BUF_FAN_TABLE).ok_or("La DLL no tiene GetDCHU_Data_Buffer")?;
-        fan::parse_table(&buf)
-    }
-
-    /// Un paso de la subida progresiva a "máximo": manda la tabla (orden 14) y, en el primer
-    /// paso, el modo 6 (personalizado). No guarda nada en AppSettings: si el proceso muere a
-    /// medias, FnKey vuelve al modo guardado de antes. Al terminar se llama a `set_fan_mode(Max)`.
-    /// Las curvas pasan la misma comprobación que las del usuario; si fallan, no se envía nada.
-    pub fn fan_ramp_step(&self, bases: &Bases, curves: &Curves, first: bool) -> Result<(), String> {
-        fan::validate(&bases.cpu, &curves.cpu).map_err(|e| format!("Procesador: {e}"))?;
-        fan::validate(&bases.gpu, &curves.gpu).map_err(|e| format!("Gráfica: {e}"))?;
-        let table = fan::build_table(bases, curves);
+    /// Velocidad fija de cada ventilador en % (procesador, gráfica): SetDCHU_Data(0x68, [cpu, gpu, 0, 0]).
+    /// Es la orden del driver de Linux para estos Clevo (CLEVO_CMD_SET_FANSPEED_VALUE), probada en
+    /// este portátil el 26/12/2026. Solo se usa unos segundos, en la subida a "máximo": cualquier
+    /// cambio de modo posterior la anula con `release_direct`. No guarda nada en AppSettings.
+    pub fn set_fan_duty(&self, cpu: u8, gpu: u8) {
+        let raw = |p: u8| (p.min(100) as f32 * 2.55).round() as u8;
         locked(|| unsafe {
             if quitting() {
                 return;
             }
             FAN_NEEDS_RESTORE.store(true, Ordering::SeqCst);
-            (self.set)(CMD_FAN_TABLE, table.as_ptr(), 256);
-            if first {
-                send_sub(self.set, SUB_FAN_MODE, FanMode::Custom.value() as u32);
-            }
+            FAN_DIRECT.store(true, Ordering::SeqCst);
+            (self.set)(CMD_FAN_DUTY, [raw(cpu), raw(gpu), 0, 0].as_ptr(), 4);
         });
-        Ok(())
     }
 
     // ------------------------------------------------------ modo de energía
@@ -460,6 +466,7 @@ pub fn restore_fan_auto() -> bool {
         return false;
     }
     unsafe {
+        release_direct(set);
         send_sub(set, SUB_FAN_MODE, FanMode::Auto.value() as u32);
         if let Some(w) = write {
             let b = [FanMode::Auto.value(), 0, 0, 0];

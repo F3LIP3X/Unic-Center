@@ -1,6 +1,6 @@
 ﻿; Instalador de Unic Center. Compilar con Inno Setup 6:  ISCC.exe instalador\unic-center.iss
 ; /DPRUEBA genera una variante aislada (otra identidad, sin arranque ni aviso de app abierta).
-#define Version "1.1.0"
+#define Version "1.1.1"
 
 [Setup]
 #ifdef PRUEBA

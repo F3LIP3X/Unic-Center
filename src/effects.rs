@@ -5,7 +5,7 @@
 //! se ve en el panel es exactamente lo que hace el teclado.
 
 use crate::dchu::{Dchu, FanMode};
-use crate::fan::{self, Bases, Curves};
+use crate::fan::{self, Curves};
 use crate::settings::{self, Effect, PowerMode, Settings, Speed};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
@@ -72,54 +72,72 @@ pub static RESUMED: AtomicBool = AtomicBool::new(false);
 /// Cuántas veces se ha reanudado (las teclas Fn vuelven a registrarse cada vez).
 pub static RESUMES: AtomicU32 = AtomicU32::new(0);
 
-/// Subida progresiva a "máximo": RAMP_STEPS curvas cada vez más altas y después el modo máximo.
-const RAMP_STEPS: u32 = 16;
-const RAMP_EVERY: Duration = Duration::from_millis(500); // 16 × 0,5 s = 8 s
+/// Subida a "máximo": cada segundo sube un 10 % un ventilador, alternando procesador y gráfica,
+/// hasta el 100 % en los dos. Entonces se pone el modo máximo del portátil.
+const RAMP_STEP: u8 = 10;
+const RAMP_EVERY: Duration = Duration::from_secs(1);
+/// Mínimo del firmware: por debajo no se empieza.
+const RAMP_FLOOR: u8 = 28;
+/// Con esta temperatura no se espera: directo a máximo.
+const RAMP_HOT: u8 = fan::SAFE_TEMP;
 
 struct Ramp {
-    bases: Bases,
-    /// % de partida de cada ventilador (lo que iban en ese momento).
-    from: (f32, f32),
-    step: u32,
+    /// % de cada ventilador (procesador, gráfica).
+    duty: [u8; 2],
+    /// Al que le toca subir.
+    turn: usize,
     next: Instant,
 }
 
 impl Ramp {
-    fn curves(&self) -> Curves {
-        let f = self.step as f32 / RAMP_STEPS as f32;
-        let ease = f * f * (3.0 - 2.0 * f); // suave al empezar y al acabar
-        let d = |from: f32| from + (98.0 - from) * ease;
-        Curves {
-            cpu: fan::ramp_curve(&self.bases.cpu, d(self.from.0)),
-            gpu: fan::ramp_curve(&self.bases.gpu, d(self.from.1)),
+    fn new(duty: [u8; 2]) -> Self {
+        Ramp { duty, turn: 0, next: Instant::now() }
+    }
+
+    fn done(&self) -> bool {
+        self.duty == [100, 100]
+    }
+
+    /// Sube el ventilador al que le toca (o el otro, si ese ya está al 100 %).
+    fn step(&mut self) {
+        if self.duty[self.turn] >= 100 {
+            self.turn ^= 1;
         }
+        let d = &mut self.duty[self.turn];
+        *d = d.saturating_add(RAMP_STEP).min(100);
+        self.turn ^= 1;
     }
 }
 
-/// Empieza la subida. Si no se puede (no hay tabla o no pasa la comprobación), va directo a
-/// máximo, que también es seguro, y lo deja escrito en fan-status.txt.
-fn start_ramp(kb: &Dchu) -> Option<Ramp> {
-    let bases = match kb.fan_bases() {
-        Ok(b) => b,
-        Err(e) => {
-            kb.set_fan_mode(FanMode::Max);
-            settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
-            return None;
+/// % al que gira de verdad un ventilador, por sus rpm (medidas en este portátil). El % que da el
+/// firmware no sirve: con Fn+1 ya dice 100 antes de que el ventilador haya acelerado.
+fn duty_from_rpm(rpm: u32) -> u8 {
+    const PTS: [(f32, f32); 5] = [(2300.0, 28.0), (3430.0, 48.0), (4330.0, 68.0), (5000.0, 88.0), (5400.0, 100.0)];
+    let r = rpm as f32;
+    if r <= PTS[0].0 {
+        return RAMP_FLOOR;
+    }
+    for w in PTS.windows(2) {
+        if r <= w[1].0 {
+            return (w[0].1 + (w[1].1 - w[0].1) * (r - w[0].0) / (w[1].0 - w[0].0)).round() as u8;
         }
-    };
-    let pct = |raw: u8| raw as f32 / 255.0 * 100.0;
-    let from = kb
-        .read_monitor()
-        .map(|r| (pct(r.cpu_duty), pct(r.gpu_duty)))
-        .unwrap_or((0.0, 0.0));
-    let ramp = Ramp { bases, from, step: 1, next: Instant::now() };
-    if let Err(e) = kb.fan_ramp_step(&ramp.bases, &ramp.curves(), true) {
+    }
+    100
+}
+
+/// Empieza la subida desde lo que giran ahora. None si ya están arriba o hace demasiado calor:
+/// entonces se pone el máximo directamente.
+fn start_ramp(kb: &Dchu) -> Option<Ramp> {
+    settings::write_fan_status(None);
+    let now = kb.read_monitor();
+    let duty = now.map_or([RAMP_FLOOR; 2], |r| [duty_from_rpm(r.cpu_rpm), duty_from_rpm(r.gpu_rpm)]);
+    let hot = now.is_some_and(|r| r.cpu_temp.max(r.gpu_temp) >= RAMP_HOT);
+    let mut ramp = Ramp::new(duty);
+    if hot || duty.iter().all(|d| *d >= 90) || !advance_ramp(kb, &mut ramp) {
         kb.set_fan_mode(FanMode::Max);
-        settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
         return None;
     }
-    settings::write_fan_status(None);
-    Some(Ramp { next: Instant::now() + RAMP_EVERY, ..ramp })
+    Some(ramp)
 }
 
 /// Avanza la subida si toca. Devuelve false cuando ha terminado.
@@ -127,16 +145,13 @@ fn advance_ramp(kb: &Dchu, ramp: &mut Ramp) -> bool {
     if Instant::now() < ramp.next {
         return true;
     }
-    ramp.step += 1;
-    if ramp.step > RAMP_STEPS {
+    let hot = kb.read_monitor().is_some_and(|r| r.cpu_temp.max(r.gpu_temp) >= RAMP_HOT);
+    ramp.step();
+    if hot || ramp.done() {
         kb.set_fan_mode(FanMode::Max);
         return false;
     }
-    if let Err(e) = kb.fan_ramp_step(&ramp.bases, &ramp.curves(), false) {
-        kb.set_fan_mode(FanMode::Max);
-        settings::write_fan_status(Some(&format!("Máximo sin subida progresiva: {e}")));
-        return false;
-    }
+    kb.set_fan_duty(ramp.duty[0], ramp.duty[1]);
     ramp.next = Instant::now() + RAMP_EVERY;
     true
 }
@@ -620,6 +635,29 @@ pub fn rgb_to_hs(rgb: [u8; 3]) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fans_climb_by_turns() {
+        let mut r = Ramp::new([28, 28]);
+        let mut seen = vec![];
+        while !r.done() {
+            r.step();
+            seen.push(r.duty);
+        }
+        assert_eq!(seen[..4], [[38, 28], [38, 38], [48, 38], [48, 48]]);
+        assert_eq!((seen.len(), seen[14], seen[15]), (16, [100, 98], [100, 100]));
+        // Si uno ya está arriba, sigue solo el otro.
+        let mut r = Ramp::new([100, 80]);
+        r.step();
+        assert_eq!(r.duty, [100, 90]);
+        r.step();
+        assert!(r.done());
+    }
+
+    #[test]
+    fn duty_follows_rpm() {
+        assert_eq!([0, 2300, 3430, 4330, 5000, 6000].map(duty_from_rpm), [28, 28, 48, 68, 88, 100]);
+    }
 
     /// Tras un mes en marcha los efectos siguen avanzando fotograma a fotograma.
     #[test]

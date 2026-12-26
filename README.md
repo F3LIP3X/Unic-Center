@@ -28,7 +28,7 @@ Luz del teclado, ventiladores, energía, batería, pantalla y métricas, sin las
 
 ## Instalar
 
-1. Descarga **`Unic-Center-Setup-1.1.0.exe`** desde [Releases](https://github.com/F3LIP3X/Unic-Center/releases/latest).
+1. Descarga **`Unic-Center-Setup-1.1.1.exe`** desde [Releases](https://github.com/F3LIP3X/Unic-Center/releases/latest).
 2. Ábrelo y sigue los pasos. No necesita permisos de administrador.
 3. Unic Center queda en la bandeja, junto al reloj. Clic izquierdo abre el panel; clic derecho, el menú rápido.
 
@@ -59,6 +59,8 @@ Los efectos se ven en el panel antes de enviarlos al teclado.
 ### Ventiladores
 
 Arrastra los puntos para dibujar la curva. A partir de 85 °C siempre van al 99 % o más, y al salir de la app vuelven a automático.
+
+En **Máximo** suben poco a poco: un 10 % cada segundo, alternando los dos ventiladores, hasta el 100 %. *Fn+1* cambia entre máximo y automático.
 
 <img src="docs/ventiladores.png" width="860" alt="Página Ventiladores con la curva personalizada">
 

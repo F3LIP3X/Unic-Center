@@ -5,6 +5,7 @@
 //! Un mismo ejecutable con dos papeles:
 //!   `teclado-rgb.exe --bg`  proceso de fondo: icono en la bandeja + controla el teclado.
 //!   `teclado-rgb.exe`       abre el panel (y arranca el fondo si no estaba).
+//! Además, el fondo lanza `--overlay` (métricas flotantes) y `--menu <x> <y>` (menú de la bandeja).
 //! Se comunican por %APPDATA%\TecladoRGB\config.json.
 //!
 //! Habla con el portátil a través de InsydeDCHU.dll (de las apps de Clevo),
@@ -41,6 +42,18 @@ fn main() {
     if std::env::args().any(|a| a == "--overlay") {
         if win::single_instance("Local\\TecladoRGB.overlay") {
             overlay::run();
+        }
+        return;
+    }
+    if std::env::args().any(|a| a == "--menu") {
+        // El anterior puede estar cerrándose todavía.
+        for _ in 0..12 {
+            if win::single_instance(win::MENU_MUTEX) {
+                let mut at = std::env::args().skip_while(|a| a != "--menu").skip(1).map(|v| v.parse().unwrap_or(0));
+                panel::quick::run(at.next().unwrap_or(0), at.next().unwrap_or(0));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         return;
     }

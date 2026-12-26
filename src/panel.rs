@@ -26,6 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Menú rápido de la bandeja (comparte las piezas de dibujo del panel).
+pub mod quick;
+
 /// Escala de toda la interfaz.
 const ZOOM: f32 = 1.28;
 /// Tamaños de ventana en píxeles (pantalla al 100 %).

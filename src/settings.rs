@@ -182,6 +182,9 @@ pub struct Settings {
     pub fan_curves: Curves,
     #[serde(deserialize_with = "lenient")]
     pub power: Option<PowerMode>,
+    /// Elegir el modo solo: rendimiento al jugar y uno tranquilo el resto del tiempo.
+    /// `power` guarda el modo manual, al que se vuelve al desactivarlo.
+    pub power_auto: bool,
     #[serde(deserialize_with = "lenient")]
     pub battery: Option<BatteryMode>,
     /// Umbrales del modo personalizado.
@@ -224,6 +227,7 @@ impl Default for Settings {
             fan: None,
             fan_curves: Curves::PRESET,
             power: None,
+            power_auto: false,
             battery: None,
             charge_start: 60,
             charge_stop: 80,
@@ -262,6 +266,30 @@ pub fn write_fan_status(msg: Option<&str>) {
 
 pub fn read_fan_status() -> Option<String> {
     std::fs::read_to_string(fan_status_path()).ok().filter(|s| !s.is_empty())
+}
+
+/// Lo que hace el modo automático ahora (lo escribe el proceso de fondo, lo lee el panel):
+/// el modo en la primera línea y el juego, si hay, en la segunda.
+fn power_status_path() -> PathBuf {
+    path().with_file_name("power-auto.txt")
+}
+
+pub fn write_power_status(now: Option<(PowerMode, Option<&str>)>) {
+    let _ = match now {
+        Some((m, game)) => std::fs::write(power_status_path(), format!("{m:?}\n{}", game.unwrap_or(""))),
+        None => std::fs::remove_file(power_status_path()),
+    };
+}
+
+pub fn read_power_status() -> Option<(PowerMode, Option<String>)> {
+    parse_power_status(&std::fs::read_to_string(power_status_path()).ok()?)
+}
+
+fn parse_power_status(text: &str) -> Option<(PowerMode, Option<String>)> {
+    let mut lines = text.lines();
+    let mode = lines.next()?;
+    let mode = PowerMode::ALL.into_iter().find(|m| format!("{m:?}") == mode)?;
+    Some((mode, lines.next().filter(|g| !g.is_empty()).map(str::to_string)))
 }
 
 pub fn modified() -> Option<SystemTime> {
@@ -544,6 +572,15 @@ mod tests {
         assert_eq!(Settings::load_from(&p).unwrap(), Settings::default());
         assert_eq!(std::fs::read(dir.join("config.bad.json")).unwrap(), raw);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn power_status() {
+        assert_eq!(parse_power_status("Performance\nFortnite"), Some((PowerMode::Performance, Some("Fortnite".into()))));
+        assert_eq!(parse_power_status("PowerSaving\n"), Some((PowerMode::PowerSaving, None)));
+        assert_eq!(parse_power_status(""), None);
+        // Un config.json de antes no trae el campo: sigue en manual.
+        assert!(!serde_json::from_str::<Settings>(r#"{"power":"Quiet"}"#).unwrap().power_auto);
     }
 
     #[test]

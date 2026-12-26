@@ -566,6 +566,8 @@ struct Panel {
     dragging: Option<u8>,
     fan_msg: Option<String>,
     fan_status: Option<String>,
+    /// Lo que está haciendo el modo de rendimiento automático (modo y juego).
+    power_now: Option<(PowerMode, Option<String>)>,
     last_status_read: Instant,
     /// La pulsación empezó en un borde: no arrastrar la ventana con ella.
     resize_press: bool,
@@ -669,6 +671,7 @@ impl Panel {
             dragging: None,
             fan_msg: None,
             fan_status: settings::read_fan_status(),
+            power_now: settings::read_power_status(),
             last_status_read: Instant::now(),
             resize_press: false,
             flexi_fw: None,
@@ -763,8 +766,8 @@ impl Panel {
             )* }
         }
         // Lista completa: si Settings gana un campo, esto deja de compilar y no se olvida.
-        let Settings { effect: _, color: _, speed: _, brightness: _, fan: _, fan_curves: _, power: _, battery: _, charge_start: _, charge_stop: _, kb_idle_min: _, warmth: _, overlay: _, overlay_pos: _, overlay_items: _, overlay_graphs: _, overlay_vertical: _ } = new;
-        adopt!(effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical);
+        let Settings { effect: _, color: _, speed: _, brightness: _, fan: _, fan_curves: _, power: _, power_auto: _, battery: _, charge_start: _, charge_stop: _, kb_idle_min: _, warmth: _, overlay: _, overlay_pos: _, overlay_items: _, overlay_graphs: _, overlay_vertical: _ } = new;
+        adopt!(effect, color, speed, brightness, fan, fan_curves, power, power_auto, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical);
         if draft_clean {
             self.draft = new.fan_curves;
         }
@@ -809,7 +812,7 @@ impl Panel {
             )* }}
         }
         let flexi_before = self.applied.flexicharger();
-        let ok = self.update_file(|cur| merge!(cur: effect, color, speed, brightness, fan, fan_curves, power, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical));
+        let ok = self.update_file(|cur| merge!(cur: effect, color, speed, brightness, fan, fan_curves, power, power_auto, battery, charge_start, charge_stop, kb_idle_min, warmth, overlay, overlay_pos, overlay_items, overlay_graphs, overlay_vertical));
         if ok && self.applied.flexicharger() != flexi_before {
             self.bat_wait = Some(Instant::now());
         }
@@ -2035,10 +2038,44 @@ impl Panel {
         let p = ui.painter().clone();
         let (x0, x1) = (inner.left(), inner.right());
         let (a, _) = self.reveal(0);
-        let status = self.s.power.map_or("Sin tocar", |m| m.name());
+        let auto = self.s.power_auto;
+        // En automático se marca el modo que está puesto ahora (cuando ya se ha aplicado).
+        let shown_mode = if auto { self.power_now.as_ref().filter(|_| self.applied.power_auto).map(|n| n.0) } else { self.s.power };
+        let status = shown_mode.map_or(if auto { "Automático" } else { "Sin tocar" }, |m| m.name());
         header(&p, x0, x1, inner.top() + 16.0, "Rendimiento", status, SEC, a * fade);
 
-        let top = inner.top() + 56.0;
+        // Interruptor del modo automático.
+        {
+            let (ra, rdy) = self.reveal(1);
+            let a = ra * fade;
+            let row = Rect::from_min_max(pos2(x0, inner.top() + 36.0 + rdy), pos2(x1, inner.top() + 72.0 + rdy));
+            let resp = clickable(ui, row, Id::new("pwr_auto"), active);
+            let h = ctx.animate_bool_with_time(Id::new("pwr_auto_h"), active && resp.hovered(), 0.16);
+            let v = tween(&ctx, Id::new("pwr_auto_on"), if auto { 1.0 } else { 0.0 }, 0.32, true);
+            let vc = v.clamp(0.0, 1.0);
+            p.rect_filled(row, cr(18.0), HOVER.gamma_multiply(a * (0.5 + 0.5 * h)));
+            p.rect_stroke(row, cr(18.0), hair(1.0, lerp_color(lerp_color(LINE, SEC, h), WHITE, vc).gamma_multiply(a)), StrokeKind::Inside);
+            let y = row.center().y;
+            let tr = p.text(pos2(row.left() + 18.0, y), Align2::LEFT_CENTER, "Automático", prop(MED), lerp_color(TEXT2, WHITE, h.max(vc)).gamma_multiply(a));
+            let sw = Rect::from_min_size(pos2(row.right() - 18.0 - 34.0, y - 9.0), vec2(34.0, 18.0));
+            let game = self.power_now.as_ref().filter(|_| auto && self.applied.power_auto).and_then(|n| n.1.as_deref());
+            let desc = match game {
+                Some(g) => format!("Jugando a {g}: rendimiento hasta que lo cierres"),
+                None => "Rendimiento al jugar y, al salir, entretenimiento (ahorro con batería)".to_string(),
+            };
+            let desc = elide(&p, &desc, prop(SMALL + 1.0), sw.left() - 16.0 - tr.right() - 16.0);
+            p.text(pos2(tr.right() + 16.0, y), Align2::LEFT_CENTER, desc, prop(SMALL + 1.0), SEC.gamma_multiply(a));
+            p.rect_filled(sw, cr(9.0), WHITE.gamma_multiply(vc * a));
+            p.rect_stroke(sw, cr(9.0), hair(1.0, lerp_color(lerp_color(SEC, TEXT2, h), WHITE, vc).gamma_multiply(a)), StrokeKind::Inside);
+            let kx = sw.left() + 9.0 + (sw.width() - 18.0) * v;
+            p.circle_filled(pos2(kx, y), KNOB - 1.0, lerp_color(TEXT2, BLACK, vc).gamma_multiply(a));
+            if active && resp.clicked() {
+                self.s.power_auto = !auto;
+                self.changed();
+            }
+        }
+
+        let top = inner.top() + 96.0;
         let list_w = ((x1 - x0) * 0.42).clamp(220.0, 360.0);
         let lx1 = x0 + list_w;
         let rx0 = lx1 + 32.0;
@@ -2052,7 +2089,7 @@ impl Panel {
         let extra = (avail - 370.0).max(0.0);
         let row_h = if tight { 44.0 } else { 52.0 + (extra * 0.2).min(26.0) };
         let pitch = if tight { 34.0 } else { 38.0 + (extra * 0.06).min(10.0) };
-        let selected = self.s.power.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
+        let selected = shown_mode.and_then(|m| PowerMode::ALL.iter().position(|x| *x == m));
         let mut hovered = None;
         for (i, m) in PowerMode::ALL.iter().copied().enumerate() {
             let (ra, rdy) = self.reveal(2 + i);
@@ -2060,7 +2097,9 @@ impl Panel {
             let r = Rect::from_min_size(pos2(x0, top + 22.0 + i as f32 * (row_h + 8.0) + rdy), vec2(list_w, row_h));
             let id = Id::new(("pwr", i));
             let is_sel = selected == Some(i);
-            let resp = clickable(ui, r, id, active && !is_sel);
+            // En automático, pulsar un modo (también el que está puesto) lo deja fijo a mano.
+            let can = active && (auto || !is_sel);
+            let resp = clickable(ui, r, id, can);
             if active && resp.hovered() {
                 hovered = Some(i);
             }
@@ -2098,8 +2137,9 @@ impl Panel {
             if k > 0.01 {
                 p.circle_filled(dc, 2.2 * k, WHITE.gamma_multiply(a));
             }
-            if active && resp.clicked() && !is_sel {
+            if can && resp.clicked() {
                 self.s.power = Some(m);
+                self.s.power_auto = false;
                 self.changed();
             }
         }
@@ -2813,9 +2853,10 @@ impl eframe::App for Panel {
             let target = r.cpu_temp as f32;
             self.temp_smooth = Some(self.temp_smooth.map_or(target, |s| smooth_toward(s, target, dt)));
         }
-        if self.section == Section::Fans && self.last_status_read.elapsed() >= Duration::from_secs(1) {
+        if matches!(self.section, Section::Fans | Section::Power | Section::Metrics) && self.last_status_read.elapsed() >= Duration::from_secs(1) {
             self.last_status_read = Instant::now();
             self.fan_status = settings::read_fan_status();
+            self.power_now = settings::read_power_status();
         }
 
         let screen = ctx.screen_rect();
@@ -3018,7 +3059,8 @@ impl Panel {
         let status = format!(
             "Encendido {} · energía: {}",
             uptime(self.sys.uptime_s),
-            self.applied.power.map_or("sin tocar".to_string(), |m| m.name().to_lowercase())
+            if self.applied.power_auto { self.power_now.as_ref().map(|n| n.0) } else { self.applied.power }
+                .map_or("sin tocar".to_string(), |m| m.name().to_lowercase())
         );
         header(&p, x0, x1, inner.top() + 16.0, "Métricas", &status, SEC, a * fade);
 

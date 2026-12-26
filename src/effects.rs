@@ -139,13 +139,48 @@ fn advance_ramp(kb: &Dchu, ramp: &mut Ramp) -> bool {
     true
 }
 
-fn apply_hardware(kb: &Dchu, s: &Settings, last: &mut Applied) {
+/// Modo de rendimiento automático.
+#[derive(Default)]
+struct AutoPower {
+    watch: crate::game::Watch,
+    /// Lo último decidido (modo y juego). None = automático apagado.
+    now: Option<(PowerMode, Option<String>)>,
+    /// Modo tranquilo al que volver si se apaga sin haber elegido nunca uno a mano.
+    rest: Option<PowerMode>,
+    started: bool,
+}
+
+impl AutoPower {
+    /// Modo de energía que toca: el automático o, si está apagado, el elegido a mano.
+    fn pick(&mut self, s: &Settings) -> Option<PowerMode> {
+        let now = s.power_auto.then(|| {
+            let game = self.watch.poll().map(str::to_string);
+            let battery = crate::game::on_battery();
+            self.rest = Some(crate::game::auto_mode(false, battery));
+            (crate::game::auto_mode(game.is_some(), battery), game)
+        });
+        if now != self.now || !self.started {
+            self.started = true;
+            settings::write_power_status(now.as_ref().map(|(m, g)| (*m, g.as_deref())));
+            if let Some((m, g)) = &now {
+                settings::log_line(0, &format!("rendimiento automático: {} ({})", m.name(), g.as_deref().unwrap_or("sin juego")));
+            }
+            if now.is_none() {
+                self.watch = Default::default();
+            }
+            self.now = now;
+        }
+        self.now.as_ref().map(|(m, _)| *m).or(s.power).or(self.rest)
+    }
+}
+
+fn apply_hardware(kb: &Dchu, s: &Settings, power: Option<PowerMode>, last: &mut Applied) {
     if crate::dchu::quitting() {
         return;
     }
     // La energía va antes que los ventiladores y, si cambia, se reenvía el modo de ventilador:
     // es lo que hacía FnKey, porque el portátil puede cambiarlo junto con el modo de energía.
-    if let Some(p) = s.power {
+    if let Some(p) = power {
         if last.power != Some(p) {
             kb.set_power_mode(p);
             last.power = Some(p);
@@ -262,6 +297,7 @@ fn run(kb: Dchu) {
     // volvemos a aplicar a los 5 y a los 20 segundos.
     let mut reapply_at = vec![Duration::from_secs(20), Duration::from_secs(5)];
     let mut applied = Applied::default();
+    let mut auto = AutoPower::default();
     // Temperatura del procesador para el efecto "temperatura" (suavizada).
     let mut temp_target: Option<f32> = None;
     let mut temp_smooth: Option<f32> = None;
@@ -308,7 +344,7 @@ fn run(kb: Dchu) {
             }
         }
         // Ventiladores, energía y batería: una orden solo cuando cambia lo elegido.
-        apply_hardware(&kb, &settings, &mut applied);
+        apply_hardware(&kb, &settings, auto.pick(&settings), &mut applied);
 
         if reapply_at.last().is_some_and(|d| started.elapsed() >= *d) {
             reapply_at.pop();

@@ -21,6 +21,7 @@ mod display;
 mod effects;
 mod fan;
 mod fps;
+mod game;
 mod hotkeys;
 #[allow(dead_code)]
 mod logo;

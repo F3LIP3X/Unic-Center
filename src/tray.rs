@@ -51,11 +51,8 @@ fn quit() {
     if dchu::restore_fan_auto() {
         let _ = Settings::update(|s| s.fan = Some(FanMode::Auto));
     }
-    // El filtro cálido no se quita solo al acabar el proceso.
-    // Las métricas flotantes se cierran solas al ver que el fondo ya no está.
-    if crate::display::warmth_left_on() {
-        crate::display::set_warmth(0);
-    }
+    // Las métricas flotantes se cierran solas al ver que el fondo ya no está. La luz nocturna se
+    // queda como esté: es de Windows.
     unsafe { PostQuitMessage(0) }
 }
 

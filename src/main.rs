@@ -27,6 +27,7 @@ mod hotkeys;
 #[allow(dead_code)]
 mod logo;
 mod metrics;
+mod night;
 mod osd;
 mod overlay;
 mod panel;

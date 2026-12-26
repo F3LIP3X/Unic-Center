@@ -25,6 +25,8 @@ const TEMP_EVERY: Duration = Duration::from_secs(3);
 /// Con las métricas flotantes activadas, cada cuánto se comprueba que siguen abiertas.
 const OVERLAY_EVERY: Duration = Duration::from_secs(10);
 const OVERLAY_TRIES: u8 = 3;
+/// Cada cuánto se mira si la luz nocturna ha cambiado desde Windows.
+const NIGHT_EVERY: Duration = Duration::from_secs(2);
 
 /// Milisegundos desde la última tecla o movimiento de ratón (de cualquier programa).
 fn idle_ms() -> u32 {
@@ -51,15 +53,15 @@ struct Applied {
     power: Option<PowerMode>,
     flexi: Option<(bool, u8, u8)>,
     ramp: Option<Ramp>,
-    /// Filtro cálido enviado y cuándo (Windows quita la rampa al cambiar de modo de pantalla).
-    warmth: Option<(u8, Instant)>,
+    /// Nivel de luz nocturna visto en los ajustes, y cuándo se miró el de Windows.
+    warmth: Option<u8>,
+    night_check: Option<Instant>,
     overlay: Option<bool>,
     /// Próxima comprobación de la ventanita y veces que se ha vuelto a abrir.
     overlay_check: Option<Instant>,
     overlay_tries: u8,
-    /// No reintentar antes de esta hora tras un fallo del límite de carga / del filtro cálido.
+    /// No reintentar antes de esta hora tras un fallo del límite de carga.
     flexi_retry: Option<Instant>,
-    warmth_retry: Option<Instant>,
 }
 
 /// Espera entre reintentos cuando una orden falla.
@@ -255,28 +257,42 @@ fn apply_hardware(kb: &Dchu, s: &Settings, power: Option<PowerMode>, last: &mut 
             last.overlay_tries += 1;
         }
     }
-    // Filtro cálido: solo se toca si alguna vez se activó; activo, se repite cada 10 s.
-    let w = s.warmth.min(3);
-    let due = match last.warmth {
-        // Puede quedar un filtro de una ejecución anterior.
-        None => w > 0 || crate::display::warmth_left_on(),
-        Some((prev, at)) => prev != w || (w > 0 && at.elapsed() >= Duration::from_secs(10)),
+    sync_night(s.warmth.min(3), last);
+}
+
+/// Luz nocturna de Windows. Solo se escribe cuando el usuario elige otro nivel en la app; si la
+/// cambia desde Windows (o lo hace su horario), es la app la que se pone al día.
+fn sync_night(want: u8, last: &mut Applied) {
+    let chosen = match last.warmth {
+        // Al arrancar manda lo que tenga Windows, salvo que venga del filtro de la versión anterior.
+        None => crate::display::clear_old_filter(),
+        Some(prev) => prev != want,
     };
-    if last.warmth.is_none() && !due {
-        last.warmth = Some((0, Instant::now())); // nada que quitar: no volver a mirar el disco
+    last.warmth = Some(want);
+    if !chosen && last.night_check.is_some_and(|t| t.elapsed() < NIGHT_EVERY) {
+        return;
     }
-    if due && last.warmth_retry.is_none_or(|t| Instant::now() >= t) {
-        if crate::display::set_warmth(w) {
-            last.warmth = Some((w, Instant::now()));
-            last.warmth_retry = None;
-        } else {
-            last.warmth_retry = Some(Instant::now() + RETRY_EVERY);
+    last.night_check = Some(Instant::now());
+    let Some(real) = crate::night::level() else {
+        if chosen {
+            settings::log_line(0, "luz nocturna: no se puede leer en esta versión de Windows");
+        }
+        return;
+    };
+    if real == want {
+        return;
+    }
+    if chosen {
+        match crate::night::set(want) {
+            Ok(()) => return,
+            Err(e) => settings::log_line(0, &e),
         }
     }
+    let _ = Settings::update(|s| s.warmth = real);
 }
 
 /// Tras reanudar: olvida lo enviado para que se reenvíe todo (ventiladores, energía, batería,
-/// filtro cálido) y marca la luz para reaplicar. No toca las métricas flotantes.
+/// luz nocturna) y marca la luz para reaplicar. No toca las métricas flotantes.
 fn resume_all(applied: &mut Applied, need_apply: &mut bool) {
     let Applied { overlay, overlay_check, overlay_tries, .. } = *applied;
     *applied = Applied { overlay, overlay_check, overlay_tries, ..Applied::default() };

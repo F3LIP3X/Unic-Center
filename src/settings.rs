@@ -192,7 +192,7 @@ pub struct Settings {
     pub charge_stop: u8,
     /// Apagar la luz del teclado tras estos minutos sin tocar teclado ni ratón (0 = nunca).
     pub kb_idle_min: u8,
-    /// Filtro cálido de la pantalla: 0 apagado, 1 suave, 2 medio, 3 fuerte.
+    /// Luz nocturna de Windows: 0 apagada, 1 suave, 2 medio, 3 fuerte.
     pub warmth: u8,
     /// Métricas flotando abajo a la izquierda.
     pub overlay: bool,

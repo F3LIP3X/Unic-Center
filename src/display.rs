@@ -1,5 +1,5 @@
 //! Pantalla: modos (resolución y hercios), datos del panel (EDID), brillo, tema de Windows
-//! y filtro cálido (rampa de gamma).
+//! (la luz nocturna está en `night`).
 
 use std::os::windows::process::CommandExt;
 use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
@@ -302,46 +302,29 @@ pub fn set_theme(dark: Option<bool>, transparency: Option<bool>) -> Result<(), S
     err.map_or(Ok(()), Err)
 }
 
-// ------------------------------------------------------------- filtro cálido
+// ------------------------------------------------- filtro de versiones anteriores
 
-/// Niveles del filtro cálido: multiplicadores de verde y azul.
-pub const WARMTH: [(f32, f32); 4] = [(1.0, 1.0), (0.94, 0.85), (0.88, 0.72), (0.82, 0.62)];
-
-/// Marca en disco de que hay un filtro puesto: la rampa sobrevive al proceso, así que al volver
-/// a arrancar hay que saber si queda una por quitar.
-fn warmth_mark() -> std::path::PathBuf {
+/// Hasta la 1.0 el filtro cálido era una rampa de gamma propia, que sobrevive al proceso; esta
+/// marca en disco dice que quedó puesta.
+fn old_filter_mark() -> std::path::PathBuf {
     crate::settings::path().with_file_name("filtro-activo")
 }
 
-pub fn warmth_left_on() -> bool {
-    warmth_mark().exists()
-}
-
-/// Aplica la rampa de gamma del nivel `level` a toda la pantalla. false si Windows la rechaza.
-pub fn set_warmth(level: u8) -> bool {
-    if level > 0 && !warmth_left_on() {
-        let _ = std::fs::write(warmth_mark(), b"");
+/// Quita el filtro de una versión anterior. true si lo había y se ha quitado.
+pub fn clear_old_filter() -> bool {
+    if !old_filter_mark().exists() {
+        return false;
     }
-    let ok = send_warmth(level);
-    if ok && level == 0 {
-        let _ = std::fs::remove_file(warmth_mark());
-    }
-    ok
-}
-
-fn send_warmth(level: u8) -> bool {
-    let (g, b) = WARMTH[(level as usize).min(WARMTH.len() - 1)];
-    let mut ramp = [[0u16; 256]; 3];
-    for i in 0..256 {
-        let v = i as f32 * 257.0;
-        ramp[0][i] = v as u16;
-        ramp[1][i] = (v * g).min(65535.0) as u16;
-        ramp[2][i] = (v * b).min(65535.0) as u16;
-    }
-    unsafe {
+    let line: [u16; 256] = std::array::from_fn(|i| i as u16 * 257);
+    let ramp = [line; 3];
+    let ok = unsafe {
         let dc = GetDC(std::ptr::null_mut());
         let ok = SetDeviceGammaRamp(dc, ramp.as_ptr() as *const _) != 0;
         ReleaseDC(std::ptr::null_mut(), dc);
         ok
+    };
+    if ok {
+        let _ = std::fs::remove_file(old_filter_mark());
     }
+    ok
 }

@@ -2573,10 +2573,10 @@ impl Panel {
             let grow = ctx.animate_bool_with_time(Id::new("disp_bri_g"), active && (resp.hovered() || resp.dragged()), 0.15);
             p.circle_filled(pos2(kx, sy), KNOB + grow * 1.5, WHITE.gamma_multiply(a));
         }
-        // Filtro cálido.
+        // Luz nocturna de Windows.
         let y = y + 56.0;
-        spaced(&p, pos2(rx, y), Align2::LEFT_CENTER, "Filtro cálido", SMALL, SEC.gamma_multiply(a));
-        p.text(pos2(rx + rw, y), Align2::RIGHT_CENTER, "Menos luz azul", prop(SMALL), SEC.gamma_multiply(a * 0.8));
+        spaced(&p, pos2(rx, y), Align2::LEFT_CENTER, "Luz nocturna", SMALL, SEC.gamma_multiply(a));
+        p.text(pos2(rx + rw, y), Align2::RIGHT_CENTER, "La de Windows", prop(SMALL), SEC.gamma_multiply(a * 0.8));
         let names: Vec<String> = ["Apagado", "Suave", "Medio", "Fuerte"].iter().map(|s| s.to_string()).collect();
         if let Some(i) = Self::chips(ui, "warm", rx, y + 14.0, rw, 4, &names, Some(self.s.warmth.min(3) as usize), a, active) {
             self.s.warmth = i as u8;

@@ -1,10 +1,9 @@
-//! Icono de la bandeja del proceso de fondo.
+//! Icono de la bandeja del proceso de fondo: clic izquierdo abre el panel, clic derecho el menú rápido.
 
 use crate::dchu;
 use crate::settings::{FanMode, Settings};
 use crate::win;
 use std::sync::atomic::Ordering;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -39,22 +38,34 @@ fn build_tray() -> Result<TrayIcon, String> {
     if unsafe { FindWindowW(shell.as_ptr(), std::ptr::null()) }.is_null() {
         return Err("la barra de tareas aún no está lista".into());
     }
-    let open = MenuItem::with_id("open", "Abrir panel", true, None);
-    let quit = MenuItem::with_id("quit", "Salir", true, None);
-    let menu = Menu::new();
-    let _ = menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]);
     TrayIconBuilder::new()
         .with_tooltip(crate::APP_TITLE)
         .with_icon(ring_icon())
-        .with_menu(Box::new(menu))
-        .with_menu_on_left_click(false)
         .build()
         .map_err(|e| e.to_string())
 }
 
-/// Ventana oculta de primer nivel: recibe el cierre de sesión/apagado y la reanudación.
+/// «Salir» del menú: deja el portátil como estaba y termina el proceso de fondo.
+fn quit() {
+    // Al salir, los ventiladores vuelven a automático si estaban en máximo o personalizado.
+    if dchu::restore_fan_auto() {
+        let _ = Settings::update(|s| s.fan = Some(FanMode::Auto));
+    }
+    // El filtro cálido no se quita solo al acabar el proceso.
+    // Las métricas flotantes se cierran solas al ver que el fondo ya no está.
+    if crate::display::warmth_left_on() {
+        crate::display::set_warmth(0);
+    }
+    unsafe { PostQuitMessage(0) }
+}
+
+/// Ventana oculta de primer nivel: recibe el cierre de sesión/apagado, la reanudación y «Salir».
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        win::WM_QUIT_APP => {
+            quit();
+            return 0;
+        }
         WM_QUERYENDSESSION => return 1, // no bloqueamos el apagado
         WM_ENDSESSION => {
             if wp != 0 {
@@ -75,7 +86,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn create_hidden_window() {
     unsafe {
-        let class: Vec<u16> = "UnicCenterEventos\0".encode_utf16().collect();
+        let class: Vec<u16> = win::EVENTS_CLASS.encode_utf16().chain(Some(0)).collect();
         let hinst = GetModuleHandleW(std::ptr::null());
         let wc = WNDCLASWrap::new(hinst, class.as_ptr());
         if RegisterClassW(&wc.0) == 0 {
@@ -119,6 +130,7 @@ pub fn run() {
     let mut tray: Option<TrayIcon> = None;
     let mut tries = 0u32;
     let mut timer = 0usize;
+    let mut menu_was_open = false;
     match build_tray() {
         Ok(t) => tray = Some(t),
         Err(_) => timer = unsafe { SetTimer(std::ptr::null_mut(), 0, RETRY_MS, None) },
@@ -145,32 +157,19 @@ pub fn run() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            match ev.id.0.as_str() {
-                "open" => win::open_panel(),
-                "quit" => {
-                    // Al salir, los ventiladores vuelven a automático si estaban en máximo o personalizado.
-                    if dchu::restore_fan_auto() {
-                        let _ = Settings::update(|s| s.fan = Some(FanMode::Auto));
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            let TrayIconEvent::Click { button, button_state, position, .. } = ev else { continue };
+            match (button, button_state) {
+                (MouseButton::Left, MouseButtonState::Up) => win::open_panel(),
+                // Con el menú abierto, pulsar otra vez el icono solo lo cierra (él mismo, al
+                // perder el foco): se apunta al bajar el botón porque al soltarlo ya no estará.
+                (MouseButton::Right, MouseButtonState::Down) => menu_was_open = win::menu_open(),
+                (MouseButton::Right, MouseButtonState::Up) => {
+                    if !std::mem::take(&mut menu_was_open) {
+                        win::open_menu(position.x as i32, position.y as i32);
                     }
-                    // El filtro cálido no se quita solo al acabar el proceso.
-                    // Las métricas flotantes se cierran solas al ver que el fondo ya no está.
-                    if crate::display::warmth_left_on() {
-                        crate::display::set_warmth(0);
-                    }
-                    unsafe { PostQuitMessage(0) }
                 }
                 _ => {}
-            }
-        }
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = ev
-            {
-                win::open_panel();
             }
         }
     }

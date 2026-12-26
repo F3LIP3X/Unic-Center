@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use windows_sys::Win32::Foundation::{GetLastError, BOOL, ERROR_ALREADY_EXISTS, HWND, LPARAM};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, MessageBoxW, SetForegroundWindow, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, MB_ICONERROR, MB_OK,
+    AllowSetForegroundWindow, EnumWindows, FindWindowW, GetWindow, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, MessageBoxW, PostMessageW, SetForegroundWindow, ShowWindow, ASFW_ANY, GWL_EXSTYLE, GW_OWNER, MB_ICONERROR, MB_OK,
     SW_RESTORE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 
@@ -15,6 +15,11 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const RUN_NAME: &str = "TecladoRGB";
 const DETACHED_PROCESS: u32 = 0x0000_0008;
+/// Existe mientras el menú de la bandeja está abierto.
+pub const MENU_MUTEX: &str = "Local\\TecladoRGB.menu";
+/// Ventana oculta del proceso de fondo y mensaje para pedirle que se cierre (WM_APP + 1).
+pub const EVENTS_CLASS: &str = "UnicCenterEventos";
+pub const WM_QUIT_APP: u32 = 0x8001;
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -32,7 +37,12 @@ pub fn exe_dir() -> PathBuf {
 pub fn single_instance(name: &str) -> bool {
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr());
-        !(h.is_null() || GetLastError() == ERROR_ALREADY_EXISTS)
+        let taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        if taken && !h.is_null() {
+            // Sin esto, al reintentar nos veríamos a nosotros mismos.
+            windows_sys::Win32::Foundation::CloseHandle(h);
+        }
+        !(h.is_null() || taken)
     }
 }
 
@@ -83,6 +93,30 @@ pub fn open_panel() {
     let _ = std::process::Command::new(exe_path())
         .creation_flags(DETACHED_PROCESS)
         .spawn();
+}
+
+pub fn menu_open() -> bool {
+    mutex_exists(MENU_MUTEX)
+}
+
+/// Abre el menú de la bandeja junto al ratón (posición en píxeles).
+pub fn open_menu(x: i32, y: i32) {
+    // Para que pueda pasar al primer plano: así se cierra al pulsar fuera.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let _ = std::process::Command::new(exe_path())
+        .args(["--menu".to_string(), x.to_string(), y.to_string()])
+        .creation_flags(DETACHED_PROCESS)
+        .spawn();
+}
+
+/// Pide al proceso de fondo que se cierre (deja los ventiladores en automático antes).
+pub fn quit_background() {
+    unsafe {
+        let h = FindWindowW(wide(EVENTS_CLASS).as_ptr(), std::ptr::null());
+        if !h.is_null() {
+            PostMessageW(h, WM_QUIT_APP, 0, 0);
+        }
+    }
 }
 
 pub fn error_box(msg: &str) {

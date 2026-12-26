@@ -125,6 +125,13 @@ fn duty_from_rpm(rpm: u32) -> u8 {
     100
 }
 
+/// Los dos al 100 % y modo máximo. La velocidad se manda también a mano: tras Fn+1 el portátil ya
+/// se cree en máximo, ignora la orden de modo y se quedaría con la del último paso.
+fn full_speed(kb: &Dchu) {
+    kb.set_fan_duty(100, 100);
+    kb.set_fan_mode(FanMode::Max);
+}
+
 /// Empieza la subida desde lo que giran ahora. None si ya están arriba o hace demasiado calor:
 /// entonces se pone el máximo directamente.
 fn start_ramp(kb: &Dchu) -> Option<Ramp> {
@@ -134,7 +141,7 @@ fn start_ramp(kb: &Dchu) -> Option<Ramp> {
     let hot = now.is_some_and(|r| r.cpu_temp.max(r.gpu_temp) >= RAMP_HOT);
     let mut ramp = Ramp::new(duty);
     if hot || duty.iter().all(|d| *d >= 90) || !advance_ramp(kb, &mut ramp) {
-        kb.set_fan_mode(FanMode::Max);
+        full_speed(kb);
         return None;
     }
     Some(ramp)
@@ -148,7 +155,7 @@ fn advance_ramp(kb: &Dchu, ramp: &mut Ramp) -> bool {
     let hot = kb.read_monitor().is_some_and(|r| r.cpu_temp.max(r.gpu_temp) >= RAMP_HOT);
     ramp.step();
     if hot || ramp.done() {
-        kb.set_fan_mode(FanMode::Max);
+        full_speed(kb);
         return false;
     }
     kb.set_fan_duty(ramp.duty[0], ramp.duty[1]);
